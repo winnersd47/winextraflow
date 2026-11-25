@@ -305,11 +305,62 @@ void WefAct(const WefSetup &s, const int strategyId, const string name)
    WefReportFill(res.order, s.action, s.entry, res.price, res.volume);
   }
 
+//+------------------------------------------------------------------+
+//| Handshake with the platform, retried each cycle until it works.  |
+//|                                                                  |
+//| Without it the advisor's first contact with the bridge is its    |
+//| first setup, which on a quiet pair is hours or days away. Until  |
+//| then a wrong BridgeToken, a host missing from the allowed list   |
+//| in Сервис > Настройки > Советники, and a bridge that simply is   |
+//| not running all look exactly like a market with no trend: an     |
+//| empty journal. Silence that could mean either is the failure     |
+//| this project keeps paying for.                                   |
+//|                                                                  |
+//| The ping costs nothing on the server — auth is checked before    |
+//| the command is dispatched, so one message proves the address,    |
+//| the token and the process at once.                               |
+//+------------------------------------------------------------------+
+bool g_bridgeOk = false;
+
+bool WefCheckBridge()
+  {
+   if(!PublishToPlatform)
+     {
+      Print("Мост: PublishToPlatform=false — решения никуда не отправляются");
+      return true;                 // nothing to check, and no reason to repeat
+     }
+   string resp = WefSend("{" + WefJsonStr("cmd", "ping") + ","
+                         + WefJsonStr("auth", BridgeToken) + "}");
+   if(StringLen(resp) == 0)
+     {
+      Print("МОСТ НЕДОСТУПЕН (", ServerHost, ":", ServerPort, "). Проверьте: ",
+            "адрес добавлен в Сервис > Настройки > Советники; mt5_server.py запущен.");
+      return false;
+     }
+   if(StringFind(resp, "Unauthorized") >= 0)
+     {
+      Print("МОСТ ОТКАЗАЛ: неверный BridgeToken. ",
+            "Значение — строка MT5_BRIDGE_TOKEN в backend/.env.");
+      return false;
+     }
+   if(StringFind(resp, "pong") < 0)
+     {
+      Print("Мост ответил неожиданно: ", resp);
+      return false;
+     }
+   Print("Мост на связи: ", resp);
+   return true;
+  }
+
 bool WefDue()
   {
    if(TimeCurrent() - g_lastCheck < CheckInterval)
       return false;
    g_lastCheck = TimeCurrent();
+   // Keep asking until the link answers once: a bridge started after the
+   // advisor was attached should not stay invisible until the next setup.
+   if(!g_bridgeOk)
+      g_bridgeOk = WefCheckBridge();
    return true;
   }
 
