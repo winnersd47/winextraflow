@@ -271,7 +271,15 @@ void WefAct(const WefSetup &s, const int strategyId, const string name)
       // monitor settles it at the level it reaches, and after 30 closed trades
       // there is something to judge. Trading first would only add losses to
       // the same conclusion.
-      Alert(head, " — AutoTrade=false, сделка не выставлена");
+      //
+      // Print, not Alert. Alert opens a modal window with a sound on every
+      // call, and this is the branch that runs on almost every cycle — ten
+      // decisions overnight meant ten windows stacked over whatever the user
+      // was doing. It also said nothing new: `head` went to the journal one
+      // line above. The alarm was on the harmless case and absent from the
+      // live one, which is backwards; an advisor that is only reporting
+      // should be quiet.
+      Print(head, " — AutoTrade=false, сделка не выставлена");
       return;
      }
    if(lots <= 0.0)
