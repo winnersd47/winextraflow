@@ -71,6 +71,9 @@ backend/scripts/watchdog_heartbeat.txt
 backend/wef_watchdog.session*
 frontend/tsconfig.tsbuildinfo
 backend/llm_parse_ledger.json
+# Articles learned at runtime by WEF_ArticleEvolution. The baseline history
+# lives in article_log.py and is versioned; this is the growing record.
+backend/article_evolution.json*
 
 # Secrets in backups and renamed copies. The patterns above only match a name
 # ENDING in .env / .session / .db, so a timestamped backup slipped through —

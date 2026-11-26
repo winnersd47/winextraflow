@@ -11,6 +11,7 @@ import logging
 import re
 import time
 from datetime import datetime, timezone
+from html import unescape
 
 import httpx
 
@@ -91,39 +92,89 @@ async def _fetch_mql5_articles() -> list[dict]:
                 logger.warning(f"MQL5 fetch failed: {resp.status_code}")
                 return []
 
-            html = resp.text
-            # Extract article links and titles
-            # Pattern: /ru/articles/NNNNN with nearby title text
-            articles = []
-            for match in re.finditer(r'href="/ru/articles/(\d+)"[^>]*>([^<]+)</a>', html):
-                article_id = int(match.group(1))
-                title = match.group(2).strip()
-                if title and len(title) > 10 and article_id > 1000:
-                    articles.append({"id": article_id, "title": title})
-
-            # Deduplicate by ID
-            seen = set()
-            unique = []
-            for a in articles:
-                if a["id"] not in seen:
-                    seen.add(a["id"])
-                    unique.append(a)
-            return unique[:20]  # Top 20
+            return _parse_articles(resp.text)
 
     except Exception as e:
         logger.warning(f"MQL5 fetch error: {e}")
         return []
 
 
-async def check_and_evolve() -> dict:
+def _clean(html_fragment: str) -> str:
+    """Tags out, entities decoded, whitespace collapsed."""
+    text = re.sub(r"<[^>]+>", " ", html_fragment)
+    return re.sub(r"\s+", " ", unescape(text)).strip()
+
+
+def _parse_articles(html: str) -> list[dict]:
+    """Pull id, title and description for each item in the listing.
+
+    The description is the point. Both the classifier and the component
+    extractor take `title + description`, and they used to be handed an empty
+    description — so they judged articles on a headline. The result was that
+    18 of the first 20 articles landed in Strategy ID 5, whose keyword list
+    contains "indicator" and "стратеги", and 18 of 20 yielded no components at
+    all. The listing carries a full abstract per article; this reads it.
+
+    Parsed by splitting on the item header rather than with one regex spanning
+    both fields: when an item has no description, a `.*?` between them runs on
+    into the next item and attaches the wrong text. A split cannot do that —
+    a missing description just comes back empty.
+    """
+    articles: list[dict] = []
+    seen: set[int] = set()
+
+    chunks = html.split('class="articles-item__title"')
+    for chunk in chunks[1:]:
+        m = re.search(r'href="/ru/articles/(\d+)"[^>]*>(.*?)</a>', chunk, re.DOTALL)
+        if not m:
+            continue
+        article_id = int(m.group(1))
+        title = _clean(m.group(2))
+        if not title or len(title) <= 10 or article_id <= 1000 or article_id in seen:
+            continue
+
+        d = re.search(r'class="articles-item__description"[^>]*>(.*?)</div>',
+                      chunk, re.DOTALL)
+        seen.add(article_id)
+        articles.append({
+            "id": article_id,
+            "title": title,
+            "description": _clean(d.group(1)) if d else "",
+        })
+
+    if not articles:
+        # The layout changed. Fall back to bare links so the run degrades to
+        # the old title-only behaviour instead of reporting nothing at all.
+        for m in re.finditer(r'href="/ru/articles/(\d+)"[^>]*>([^<]+)</a>', html):
+            article_id, title = int(m.group(1)), m.group(2).strip()
+            if title and len(title) > 10 and article_id > 1000 and article_id not in seen:
+                seen.add(article_id)
+                articles.append({"id": article_id, "title": title, "description": ""})
+        if articles:
+            logger.warning("MQL5 listing layout changed: descriptions unavailable, "
+                           "classification falls back to titles only")
+
+    return articles[:20]
+
+
+async def check_and_evolve(limit: int = 5, force: bool = False) -> dict:
     """Main entry: check for new articles and evolve if found.
 
     Returns summary of what happened. Rate-limited to 1/hour.
+
+    `limit` caps how many new articles one cycle takes on. The dashboard keeps
+    the original 5 — it runs on every page load and should stay cheap. A
+    scheduled run passes a larger number, because at 5 a day a backlog of 40
+    unprocessed articles takes over a week to clear and the queue is refilled
+    faster than it drains.
+
+    `force` skips the cooldown. The cooldown is a module global, so a fresh
+    process never trips it; this is only for a caller inside a long-lived one.
     """
     global _last_fetch_time, _last_result
 
     now = time.time()
-    if now - _last_fetch_time < _FETCH_COOLDOWN and _last_result:
+    if not force and now - _last_fetch_time < _FETCH_COOLDOWN and _last_result:
         return _last_result
 
     _last_fetch_time = now
@@ -147,9 +198,10 @@ async def check_and_evolve() -> dict:
 
     # Process new articles
     processed = []
-    for a in new_articles[:5]:  # Max 5 per cycle
-        main_id, secondary_ids = _classify_article(a["title"], "")
-        components = _extract_components(a["title"], "")
+    for a in new_articles[:max(1, limit)]:
+        desc = a.get("description", "")
+        main_id, secondary_ids = _classify_article(a["title"], desc)
+        components = _extract_components(a["title"], desc)
 
         entry = article_log.record(
             article_id=a["id"],

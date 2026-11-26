@@ -2,13 +2,35 @@
 
 Each article is classified, components extracted, and architecture evolved.
 This log provides traceability: which article contributed what to the system.
+
+The class called itself persistent long before it was. Everything below the
+built-in history lived in one Python list and died with the process, so
+auto_evolution could fetch MQL5, classify five articles, log "evolved" — and
+leave nothing behind. Scheduling that produces a job that runs forever and
+accumulates nothing, and `is_processed` never recognises an article, so the
+same five are re-processed on every run.
+
+So articles learned at runtime are now mirrored into a JSON file beside the
+database. The built-in history stays in code and is NOT written to the file:
+it is the baseline, the file is only what has been learned since, and keeping
+them apart means editing the baseline can never conflict with the store.
+
+Saving never raises. A dashboard that cannot write its audit trail should
+still serve the dashboard.
 """
 
+import json
 import logging
+import os
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+# backend/app/services/quant/article_log.py -> backend/article_evolution.json
+STORE_PATH = Path(__file__).resolve().parents[3] / "article_evolution.json"
 
 
 @dataclass
@@ -28,9 +50,77 @@ class ProcessedArticle:
 class ArticleEvolutionLog:
     """Persistent log of all articles processed by the evolutionary protocol."""
 
-    def __init__(self):
+    def __init__(self, store_path: Path | None = None):
+        self.store_path = Path(store_path) if store_path else STORE_PATH
         self.articles: list[ProcessedArticle] = []
         self._init_history()
+        # Everything the built-in history declares is the baseline; the store
+        # holds only what was learned afterwards.
+        self._builtin_ids = {a.article_id for a in self.articles}
+        self._load()
+
+    def _load(self) -> None:
+        """Merge the learned-article store into the built-in history."""
+        if not self.store_path.exists():
+            return
+        try:
+            raw = json.loads(self.store_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            logger.warning(f"article store unreadable ({self.store_path}): {e}")
+            return
+
+        known = {a.article_id for a in self.articles}
+        loaded = 0
+        for item in raw.get("articles", []):
+            try:
+                aid = int(item["article_id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if aid in known:
+                continue
+            try:
+                self.articles.append(ProcessedArticle(
+                    article_id=aid,
+                    url=str(item.get("url", "")),
+                    title=str(item.get("title", "")),
+                    main_strategy_id=int(item.get("main_strategy_id", 5)),
+                    secondary_ids=[int(x) for x in item.get("secondary_ids", [])],
+                    components_extracted=[str(x) for x in item.get("components_extracted", [])],
+                    branch_impact=str(item.get("branch_impact", "")),
+                    evolution_summary=str(item.get("evolution_summary", "")),
+                    processed_at=str(item.get("processed_at", "")),
+                ))
+            except (TypeError, ValueError) as e:
+                logger.warning(f"article {aid} in store is malformed, skipped: {e}")
+                continue
+            known.add(aid)
+            loaded += 1
+        if loaded:
+            logger.info(f"article store: {loaded} learned articles loaded from {self.store_path}")
+
+    def _save(self) -> None:
+        """Write the learned articles out, atomically. Never raises."""
+        learned = [a for a in self.articles if a.article_id not in self._builtin_ids]
+        payload = {
+            "note": "Articles learned at runtime. The built-in history lives in "
+                    "article_log.py and is deliberately not duplicated here.",
+            "saved_at": datetime.now(timezone.utc).isoformat(),
+            "articles": [a.__dict__ for a in learned],
+        }
+        try:
+            self.store_path.parent.mkdir(parents=True, exist_ok=True)
+            # Temp file in the same directory, then replace: a crash mid-write
+            # leaves the previous store intact rather than a truncated one.
+            fd, tmp = tempfile.mkstemp(dir=self.store_path.parent, suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, ensure_ascii=False, indent=2)
+                os.replace(tmp, self.store_path)
+            except BaseException:
+                Path(tmp).unlink(missing_ok=True)
+                raise
+        except Exception as e:
+            logger.warning(f"article store not written ({self.store_path}): {e}")
 
     def _init_history(self):
         """Pre-load articles that were processed before this log existed."""
@@ -1218,6 +1308,7 @@ class ArticleEvolutionLog:
             processed_at=datetime.now(timezone.utc).isoformat(),
         )
         self.articles.append(entry)
+        self._save()
         logger.info(f"Article #{article_id} processed: {title} → Strategy ID {main_strategy_id}")
         return entry
 
