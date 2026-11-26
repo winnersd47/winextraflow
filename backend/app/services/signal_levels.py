@@ -26,10 +26,24 @@ logger = logging.getLogger(__name__)
 
 STOP_ATR_MULT = 2.0        # stop distance = 2 x ATR
 TP_ATR_MULT = 4.0          # first target = 4 x ATR  ->  R:R 1:2 by construction
+RR_BY_CONSTRUCTION = TP_ATR_MULT / STOP_ATR_MULT   # the ratio that must survive
 MIN_STOP_ATR = 1.0         # reject/widen anything tighter than 1 ATR
-MIN_STOP_PCT = 0.010       # floor: never a stop tighter than 1%
 MAX_STOP_PCT = 0.12        # cap: beyond this the position is not risk-controlled
 ATR_DAYS = 30
+
+# Sanity guard, not a strategy parameter. This used to be 1%, which inverted the
+# geometry on every quiet instrument: the stop was floored at 1% while the target
+# was still computed as 4 x ATR, so for anything with ATR under 0.25% the target
+# ended up nearer than the stop. Ten MT5 forex signals were recorded on 2026-11-25
+# with R:R between 0.11 and 0.18 — a stop eighteen times further than the target,
+# which needs 88% accuracy to break even and produces a flattering win rate while
+# losing money.
+#
+# The 1% was added for crypto, where one ATR already exceeds 1%, so it never bound
+# in the case it was written for. MIN_STOP_ATR is the real protection against a
+# noise-bait stop; this only keeps a broken or zero ATR from producing an
+# absurdly tight one.
+MIN_STOP_PCT = 0.0005      # 0.05%
 
 
 async def atr_pct(ticker: str, days: int = ATR_DAYS) -> float | None:
@@ -127,8 +141,17 @@ async def resolve_levels(ticker: str, action: str, entry: float,
     # So the first target sits at a horizon comparable to the stop, and the analyst
     # number is carried separately as the long-horizon reference. Only ever moved
     # closer: we never invent a target more ambitious than the source's.
-    if atr and out["take_profit"] and entry:
-        near = entry * (1 + atr * TP_ATR_MULT) if is_buy else entry * (1 - atr * TP_ATR_MULT)
+    # The near target is measured against the stop that was ACTUALLY applied,
+    # not against ATR on its own. The two agree whenever the stop ended up at
+    # 2 x ATR, and disagree exactly when a floor or the cap moved it — which is
+    # the case this got wrong. Deriving it from the stop is also what the
+    # comment above already promises: a target "at a horizon comparable to the
+    # stop", and R:R 1:2 by construction for every instrument, not just the
+    # ones whose volatility happens to sit between the floor and the cap.
+    if atr and out["take_profit"] and entry and out["stop_loss"]:
+        stop_pct = abs(entry - out["stop_loss"]) / entry
+        near_pct = stop_pct * RR_BY_CONSTRUCTION
+        near = entry * (1 + near_pct) if is_buy else entry * (1 - near_pct)
         far = out["take_profit"]
         far_pct = abs(far - entry) / entry
         if (is_buy and near < far) or (not is_buy and near > far):
@@ -136,7 +159,7 @@ async def resolve_levels(ticker: str, action: str, entry: float,
             out["take_profit"] = round(near, 6)
             out["notes"].append(
                 f"цель {far_pct:.0%} — прогноз на год; ближняя цель "
-                f"{abs(near - entry) / entry:.1%} ({TP_ATR_MULT:g}×ATR), "
+                f"{near_pct:.1%} ({RR_BY_CONSTRUCTION:g}× стопа), "
                 f"годовой ориентир сохранён отдельно")
 
     return out
