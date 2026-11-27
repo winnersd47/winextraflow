@@ -59,3 +59,100 @@ def test_string_trim_is_not_returned_as_a_value(src: Path):
                 f"снятых символов, а не строка; резать надо на месте, "
                 f"возвращать саму переменную"
             )
+
+
+# ───────────────────── indexing direction ─────────────────────
+#
+# The third shape, and the most expensive so far. MQL5's Copy* functions fill
+# the destination array OLDEST FIRST unless ArraySetAsSeries is called on it,
+# while every advisor was written as though index 0 were the current bar.
+# Nothing warns — the code compiles, runs, and reads real numbers from the
+# wrong end of the window:
+#
+#   S1  slope = slow[0] - slow[SlopeBars] came out NEGATED, so the "trend
+#       following" buy rule required the slow EMA to be falling. It also
+#       compared the fast EMA of the previous bar against the slow EMA of
+#       five bars earlier. The rule it traded for weeks is in no comment.
+#   S4  the volume filter tested the OLDEST bar of its window against the
+#       average of the nineteen that followed it.
+#   S2  survived only because MathAbs made the direction irrelevant.
+#
+# The rule: a Copy* that asks for more than one element must pin the
+# indexing. A single element has no order, so those are exempt. Code that
+# genuinely wants oldest-first says so with a `chronological` comment — the
+# bridge does, because the platform reads closes[-1] as the latest bar.
+
+COPY_FNS = ("CopyBuffer", "CopyRates", "CopyTime", "CopyOpen", "CopyHigh",
+            "CopyLow", "CopyClose", "CopyTickVolume", "CopyRealVolume",
+            "CopySpread")
+
+
+def _copy_calls(text: str):
+    """Yield (lineno, fn, count_arg, dest_array) for every Copy* call."""
+    for lineno, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith("//"):
+            continue
+        for fn in COPY_FNS:
+            start = stripped.find(fn + "(")
+            if start < 0:
+                continue
+            inner = stripped[start + len(fn) + 1:]
+            depth, buf = 0, ""
+            for ch in inner:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")" and depth == 0:
+                    break
+                elif ch == ")":
+                    depth -= 1
+                buf += ch
+            args = [a.strip() for a in buf.split(",")] if buf else []
+            if len(args) < 2:
+                continue
+            yield lineno, fn, args[-2], args[-1].rstrip("[]").strip()
+
+
+@pytest.mark.parametrize("src", SOURCES, ids=lambda p: p.name)
+def test_multi_element_copies_pin_their_indexing(src: Path):
+    """Index 0 must mean what the surrounding code thinks it means."""
+    text = src.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+
+    for lineno, fn, count, dest in _copy_calls(text):
+        if count == "1":
+            continue                      # one element has no ordering
+        if f"ArraySetAsSeries({dest}" in text:
+            continue
+        # An explicit opt-out, stated near the call.
+        window = " ".join(lines[max(0, lineno - 7):lineno])
+        if "chronological" in window.lower():
+            continue
+        raise AssertionError(
+            f"{src.name}:{lineno} — {fn} просит {count} элементов в {dest}[], "
+            f"но порядок не закреплён. Без ArraySetAsSeries({dest}, true) "
+            f"индекс 0 — САМЫЙ СТАРЫЙ бар окна, а не текущий. Именно так S1 "
+            f"месяцами считала наклон с обратным знаком. Если старый-первым "
+            f"нужен намеренно — напишите рядом комментарий со словом "
+            f"chronological."
+        )
+
+
+def test_the_guard_would_have_caught_the_s1_defect():
+    """The check is worth nothing if it does not reject the original line."""
+    broken = ("void f(){ double slow[];\n"
+              "   if(CopyBuffer(hSlow, 0, 0, SlopeBars + 1, slow) < 1) return;\n"
+              "   double slope = slow[0] - slow[SlopeBars]; }")
+    calls = list(_copy_calls(broken))
+    assert calls, "разбор не нашёл вызов CopyBuffer — проверка слепа"
+    lineno, fn, count, dest = calls[0]
+    assert fn == "CopyBuffer"
+    assert count == "SlopeBars + 1"
+    assert dest == "slow"
+    assert "ArraySetAsSeries(slow" not in broken
+
+
+def test_single_element_copies_stay_exempt():
+    """WefATR copies one value; demanding AS_SERIES there would be noise."""
+    ok = "   if(CopyBuffer(g_atrHandle, 0, 0, 1, buf) < 1)\n      return 0.0;"
+    assert [c[2] for c in _copy_calls(ok)] == ["1"]

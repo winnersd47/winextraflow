@@ -204,6 +204,9 @@ void AnalyzeCurrentSymbol()
 string BuildCandlesJSON(string symbol, ENUM_TIMEFRAMES tf, int count)
 {
    MqlRates rates[];
+   // chronological: deliberately oldest-first. The platform reads the series
+   // as closes[-1] for the latest bar (mt5_bridge.py), so reversing this
+   // would hand it the oldest price as the current one.
    int copied = CopyRates(symbol, tf, 0, count, rates);
    if(copied < 20) return "";
 

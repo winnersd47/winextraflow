@@ -41,6 +41,12 @@ void OnTick()
       return;
 
    double rsi[], upper[], lower[], ema[];
+   // ema[] holds eleven bars and the flat filter reads ema[0] against
+   // ema[10]. Oldest-first those two are swapped, which survives only
+   // because MathAbs makes the slope sign irrelevant here — S1 had the same
+   // defect without the MathAbs and traded the inverted rule for weeks. Pin
+   // the indexing rather than keep relying on that accident.
+   ArraySetAsSeries(ema, true);
    if(CopyBuffer(hRSI, 0, 0, 1, rsi) < 1)
       return;
    if(CopyBuffer(hBand, 1, 0, 1, upper) < 1)

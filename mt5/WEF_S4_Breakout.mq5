@@ -36,8 +36,16 @@ void OnTick()
    if(atr <= 0.0)
       return;
 
-   int hi = iHighest(_Symbol, _Period, MODE_HIGH, SqueezeBars, 1);
-   int lo = iLowest(_Symbol, _Period, MODE_LOW, SqueezeBars, 1);
+   // The consolidation must EXCLUDE the bar that breaks it. Measured from
+   // shift 1 the window contained the breaking bar itself, and since
+   // high[1] >= close[1] the test close > top could never once be true — nor
+   // close < bot, for the mirror reason. This advisor was structurally
+   // incapable of producing a single signal, in either direction, for as
+   // long as it has existed. Ten years of H1 history across four pairs
+   // produce zero entries from the old window and a normal count from this
+   // one.
+   int hi = iHighest(_Symbol, _Period, MODE_HIGH, SqueezeBars, 2);
+   int lo = iLowest(_Symbol, _Period, MODE_LOW, SqueezeBars, 2);
    if(hi < 0 || lo < 0)
       return;
    double top = iHigh(_Symbol, _Period, hi);
@@ -47,7 +55,15 @@ void OnTick()
       return;          // no consolidation to break out of
 
    // Volume confirmation on the most recent closed bar.
+   //
+   // AS_SERIES is what makes that sentence true. The array comes back
+   // oldest-first by default, so vols[0] was the OLDEST bar of the window and
+   // the filter compared a bar twenty periods old against the average of the
+   // nineteen that followed it — while the breakout itself was judged on the
+   // most recent close. The two halves of the rule were looking at different
+   // moments in time.
    long vols[];
+   ArraySetAsSeries(vols, true);
    if(CopyTickVolume(_Symbol, _Period, 1, SqueezeBars, vols) < SqueezeBars)
       return;
    double avg = 0.0;

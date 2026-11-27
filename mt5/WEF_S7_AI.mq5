@@ -32,6 +32,8 @@ int OnInit()
 string CandlesJson(const int count)
   {
    MqlRates r[];
+   // chronological: deliberately oldest-first, as the platform expects —
+   // mt5_bridge.py takes closes[-1] as the latest bar.
    int got = CopyRates(_Symbol, _Period, 0, count, r);
    if(got <= 0)
       return "";
