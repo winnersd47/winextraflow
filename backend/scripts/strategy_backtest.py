@@ -120,6 +120,29 @@ def macd(c, fast, slow, sig):
     return main, sma(main, sig)        # SMA signal: MetaTrader's convention
 
 
+def rolling_z(c, period):
+    """Z-score of the close against its own trailing window.
+
+    Running sums rather than a slice per bar: the per-bar version dominated
+    the whole run once six timeframes were being swept.
+    """
+    out = [None] * len(c)
+    s = s2_ = 0.0
+    for i, x in enumerate(c):
+        s += x
+        s2_ += x * x
+        if i >= period:
+            old = c[i - period]
+            s -= old
+            s2_ -= old * old
+        if i >= period - 1:
+            m = s / period
+            var = s2_ / period - m * m
+            if var > 0:
+                out[i] = (x - m) / math.sqrt(var)
+    return out
+
+
 def rolling_extremes(h, l, window, skip=1):
     """Highest high and lowest low over `window` bars ending at i-skip.
 
@@ -274,15 +297,10 @@ def s5(i, d, min_votes=3):
     return None
 
 
-def s6(i, d, z_period=50, z_entry=2.0):
-    win = d["c"][i - z_period + 1:i + 1]
-    if len(win) < z_period:
+def s6(i, d, z_entry=2.0):
+    z = d["z"][i]
+    if z is None:
         return None
-    m = statistics.fmean(win)
-    sd = math.sqrt(sum((x - m) ** 2 for x in win) / len(win))
-    if sd <= 0:
-        return None
-    z = (d["c"][i] - m) / sd
     if z <= -z_entry:
         return "buy"
     if z >= z_entry:
@@ -290,15 +308,168 @@ def s6(i, d, z_period=50, z_entry=2.0):
     return None
 
 
+# ──────────────── variants drawn from the evolution registry ────────────────
+#
+# The registry holds 364 components across 128 MQL5 articles, and almost every
+# one of them appears exactly once: they are keyword tags lifted from titles
+# and abstracts, not implementations and not evidence. They can say what is
+# worth trying; they cannot say what works. Each variant below names the
+# component it comes from, and is measured against the same random control as
+# everything else, because a tag is a hypothesis.
+
+def s1_slope_floor(i, d, slope_bars=5, min_slope_atr=0.10):
+    """ID1 `least_squares_trendline` + `volatility_adaptive_indicator`.
+
+    S1 accepts any slope above zero. The live log shows it entering on
+    "наклон +0.00001 за 5 баров" — a number indistinguishable from flat,
+    which is how a trend rule ends up trading noise. This fits the slow EMA
+    by least squares over the window and requires the rise across it to be a
+    real fraction of one ATR, so the threshold scales with volatility instead
+    of being a constant somebody picked.
+    """
+    f, s, c, a = d["ema12"], d["ema26"], d["c"], d["atr"][i]
+    if a <= 0:
+        return None
+    n = slope_bars + 1
+    xs = range(n)
+    ys = s[i - slope_bars:i + 1]
+    mx = (n - 1) / 2.0
+    my = sum(ys) / n
+    den = sum((x - mx) ** 2 for x in xs)
+    if den <= 0:
+        return None
+    beta = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+    rise = beta * slope_bars                      # total move across the window
+    if abs(rise) < min_slope_atr * a:
+        return None                               # flat in any meaningful sense
+    if f[i] > s[i] and c[i] > f[i] and rise > 0:
+        return "buy"
+    if f[i] < s[i] and c[i] < f[i] and rise < 0:
+        return "sell"
+    return None
+
+
+def s1_absolute_momentum(i, d, slope_bars=5, lookback=60, min_move_atr=1.0):
+    """ID1, from `dual_momentum_signal` in top_strategies.py.
+
+    Dual momentum refuses a long unless the asset is also rising on its own
+    over a longer horizon. The published version compares against a benchmark
+    and an annual risk-free rate, which does not transfer to intraday forex;
+    the absolute-momentum half does. Requires the move over `lookback` bars
+    to exceed one ATR in the direction being taken.
+    """
+    side = s1_intended(i, d, slope_bars=slope_bars)
+    if side is None or i < lookback:
+        return None
+    a = d["atr"][i]
+    if a <= 0:
+        return None
+    move = d["c"][i] - d["c"][i - lookback]
+    if side == "buy" and move > min_move_atr * a:
+        return "buy"
+    if side == "sell" and -move > min_move_atr * a:
+        return "sell"
+    return None
+
+
+def s2_session(i, d, quiet_from=21, quiet_to=7):
+    """ID2 `session_decomposition`.
+
+    Fading an extreme is a bet that nothing is driving it. London and New York
+    are when something usually is. Restricts S2 to the quiet hours between the
+    New York close and the London open, server time.
+    """
+    hour = d["hour"][i]
+    inside = (hour >= quiet_from or hour < quiet_to)
+    return s2(i, d) if inside else None
+
+
+def s3_statistical_levels(i, d, max_range_atr=6.0, edge_tol=0.15):
+    """ID3 `statistical_levels` — the only component the registry recorded twice.
+
+    S3 builds its channel from the single highest high and lowest low of the
+    window, so one spike defines both edges and the "channel" can be an
+    artefact of one bar. This uses the 10th and 90th percentile of the closes
+    instead: the same idea, measured where price actually spent its time.
+    """
+    a = d["atr"][i]
+    if a <= 0 or i < 31:
+        return None
+    win = sorted(d["c"][i - 30:i])
+    bot, top = win[len(win) // 10], win[-max(1, len(win) // 10)]
+    height = top - bot
+    if height <= 0 or height > max_range_atr * a:
+        return None
+    px, band = d["c"][i], height * edge_tol
+    if px <= bot + band:
+        return "buy"
+    if px >= top - band:
+        return "sell"
+    return None
+
+
+def s3_stat_levels(i, side, d):
+    """Levels for the percentile channel: far edge as target, 1 ATR outside."""
+    a = d["atr"][i]
+    if a <= 0 or i < 31:
+        return None
+    win = sorted(d["c"][i - 30:i])
+    bot, top = win[len(win) // 10], win[-max(1, len(win) // 10)]
+    if side == "buy":
+        return bot - STOP_ATR_MULT * a * 0.5, top
+    return top + STOP_ATR_MULT * a * 0.5, bot
+
+
+def s4_confirmed(i, d, squeeze_bars=20, max_squeeze_atr=4.0, vol_mult=1.5,
+                 min_push_atr=0.25):
+    """ID4 `breakout_confirmation`.
+
+    Exceeding a level by one tick is not leaving a range. Requires the close
+    to finish at least a quarter of an ATR beyond the edge.
+    """
+    side = s4(i, d, squeeze_bars, max_squeeze_atr, vol_mult)
+    if side is None:
+        return None
+    a, close = d["atr"][i], d["c"][i - 1]
+    if side == "buy" and close - d["sq_hi"][i] >= min_push_atr * a:
+        return "buy"
+    if side == "sell" and d["sq_lo"][i] - close >= min_push_atr * a:
+        return "sell"
+    return None
+
+
+def s6_persistent(i, d, z_entry=2.0, hold=3):
+    """ID6 `tail_dependency_model`.
+
+    A z-score crossing its threshold on one bar is often a print, not a
+    dislocation. Requires the deviation to have been there `hold` bars ago as
+    well, at a lower threshold — persistence, not a spike.
+    """
+    z = d["z"][i]
+    if z is None or i < hold or d["z"][i - hold] is None:
+        return None
+    prev = d["z"][i - hold]
+    if z <= -z_entry and prev <= -z_entry * 0.5:
+        return "buy"
+    if z >= z_entry and prev >= z_entry * 0.5:
+        return "sell"
+    return None
+
+
 STRATEGIES = {
-    "S1 как задумано":   (s1_intended, default_levels),
-    "S1 как работал":    (s1_deployed, default_levels),
-    "S2 Mean Reversion": (s2, default_levels),
-    "S3 Range / Flat":   (s3, s3_levels),
-    "S4 Breakout":       (s4, default_levels),
-    "S4 как работал":    (s4_deployed, default_levels),
+    "S1 как задумано":    (s1_intended, default_levels),
+    "S1 как работал":     (s1_deployed, default_levels),
+    "S1 +порог наклона":  (s1_slope_floor, default_levels),
+    "S1 +импульс":        (s1_absolute_momentum, default_levels),
+    "S2 Mean Reversion":  (s2, default_levels),
+    "S2 +сессия":         (s2_session, default_levels),
+    "S3 Range / Flat":    (s3, s3_levels),
+    "S3 +статуровни":     (s3_statistical_levels, s3_stat_levels),
+    "S4 Breakout":        (s4, default_levels),
+    "S4 +подтверждение":  (s4_confirmed, default_levels),
     "S5 Multi-Indicator": (s5, default_levels),
-    "S6 Stat (z-score)": (s6, default_levels),
+    "S6 Stat (z-score)":  (s6, default_levels),
+    "S6 +устойчивость":   (s6_persistent, default_levels),
 }
 
 
@@ -411,6 +582,8 @@ def build(rates, info):
     d["rsi"] = rsi_wilder(c, 14)
     _, d["bb_up"], d["bb_lo"] = bollinger(c, 20, 2.0)
     d["macd"], d["macd_sig"] = macd(c, 12, 26, 9)
+    d["hour"] = [(int(r["time"]) // 3600) % 24 for r in rates]
+    d["z"] = rolling_z(c, 50)
     d["ch_hi"], d["ch_lo"] = rolling_extremes(d["h"], d["l"], 30, skip=1)
     d["sq_hi"], d["sq_lo"] = rolling_extremes(d["h"], d["l"], 20, skip=2)
     # The window as it was deployed: it contained the breaking bar.
@@ -418,23 +591,25 @@ def build(rates, info):
     return d
 
 
-def main(symbols, only, tf_name):
-    if not mt5.initialize():
-        print("mt5.initialize failed:", mt5.last_error())
-        return 1
+def measure(symbols, only, tf_name, verbose=True):
     tf = getattr(mt5, "TIMEFRAME_" + tf_name.upper(), None)
     if tf is None:
         print(f"неизвестный таймфрейм: {tf_name}")
-        return 1
+        return None
 
-    random.seed(SEED)
+    random.seed(SEED)                  # same draws for every timeframe
     grand = defaultdict(list)
     cells = defaultdict(list)          # (strategy) -> list of per-cell totals
+    drags, spans = [], []
 
     for sym in symbols:
         rates = mt5.copy_rates_from_pos(sym, tf, 0, MAX_BARS)
-        if rates is None or len(rates) < 5000:
-            print(f"{sym}: недостаточно истории ({mt5.last_error()})")
+        # 65000 bars is ~10.5 years on H1 but only ~2.6 on M15, and on H4 and
+        # above the broker simply has less history than the cap. 1500 keeps
+        # the daily series usable while still refusing a stub.
+        if rates is None or len(rates) < 1500:
+            print(f"{sym} {tf_name}: недостаточно истории "
+                  f"({0 if rates is None else len(rates)} баров)")
             continue
         info = mt5.symbol_info(sym)
         cost = info.spread * info.point
@@ -451,13 +626,17 @@ def main(symbols, only, tf_name):
         # Report the ratio: it is the hurdle any edge has to clear.
         atr_mid = statistics.fmean(d["atr"][start:])
         drag = cost / (STOP_ATR_MULT * atr_mid) if atr_mid > 0 else 0.0
-        print(f"\n═══ {sym} {tf_name.upper()} — {n} баров, "
-              f"{t(0):%Y-%m-%d} .. {t(-1):%Y-%m-%d}, спред {info.spread} п. "
-              f"= {drag:.3f}R за сделку ═══")
+        drags.append(drag)
+        spans.append((t(0), t(-1)))
+        if verbose:
+            print(f"\n═══ {sym} {tf_name.upper()} — {n} баров, "
+                  f"{t(0):%Y-%m-%d} .. {t(-1):%Y-%m-%d}, спред {info.spread} п. "
+                  f"= {drag:.3f}R за сделку ═══")
 
         for k in range(PERIODS):
             a, b = edges[k], edges[k + 1]
-            print(f"\n период {k + 1}: {t(a):%Y-%m-%d} .. {t(b - 1):%Y-%m-%d}")
+            if verbose:
+                print(f"\n период {k + 1}: {t(a):%Y-%m-%d} .. {t(b - 1):%Y-%m-%d}")
             for name, (rule, levels) in STRATEGIES.items():
                 if only and only not in name:
                     continue
@@ -476,31 +655,115 @@ def main(symbols, only, tf_name):
                 st = stats(res)
                 if st:
                     cells[name].append(st["total"])
-                print(line(name, st))
-                print(line("   ^ контроль", stats(ctl)))
+                if verbose:
+                    print(line(name, st))
+                    print(line("   ^ контроль", stats(ctl)))
 
-    print("\n" + "═" * 78)
-    print("ВСЁ ВМЕСТЕ — 4 пары x 3 периода")
-    print("═" * 78)
+    out = {}
     for name in STRATEGIES:
         if only and only not in name:
             continue
         st, ct = stats(grand[name]), stats(grand[name + " ~контроль"])
-        print(line(name, st))
-        print(line("   ^ контроль", ct))
+        edge = sigma = None
         if st and ct:
-            diff = st["exp"] - ct["exp"]
+            edge = st["exp"] - ct["exp"]
             se = math.sqrt(st["se"] ** 2 + ct["se"] ** 2)
-            z = diff / se if se > 0 else 0.0
-            pos = sum(1 for x in cells[name] if x > 0)
-            print(f"  {'   ^ против контроля':24} {diff:+.3f}R  ({z:+.2f}σ)   "
-                  f"прибыльных ячеек: {pos} из {len(cells[name])}")
-        print()
+            sigma = edge / se if se > 0 else 0.0
+        out[name] = {"st": st, "ct": ct, "edge": edge, "sigma": sigma,
+                     "pos": sum(1 for x in cells[name] if x > 0),
+                     "n_cells": len(cells[name])}
 
-    print("при цели ровно вдвое дальше стопа безубыточная точность — 33.3%")
-    print("ячейка = одна пара в одном периоде; 12 ячеек всего")
-    mt5.shutdown()
+    if verbose:
+        print("\n" + "═" * 78)
+        print(f"ВСЁ ВМЕСТЕ — {tf_name.upper()}, {len(spans)} пар x {PERIODS} периода")
+        print("═" * 78)
+        for name, r in out.items():
+            print(line(name, r["st"]))
+            print(line("   ^ контроль", r["ct"]))
+            if r["edge"] is not None:
+                print(f"  {'   ^ против контроля':24} {r['edge']:+.3f}R  "
+                      f"({r['sigma']:+.2f}σ)   прибыльных ячеек: "
+                      f"{r['pos']} из {r['n_cells']}")
+            print()
+        print("при цели ровно вдвое дальше стопа безубыточная точность — 33.3%")
+
+    return {"rows": out,
+            "drag": statistics.fmean(drags) if drags else 0.0,
+            "span": (min(s[0] for s in spans), max(s[1] for s in spans))
+                    if spans else None}
+
+
+def sweep(symbols, only, timeframes):
+    """Which timeframe suits each strategy — judged against its own control.
+
+    Raw expectancy cannot answer this: the spread is a fixed cost against a
+    stop that shrinks with the timeframe, so the lowest timeframe always
+    looks worst and the highest always looks best, whatever the rule does.
+    The comparison that means something is the gap to a random entry measured
+    on the SAME bars with the SAME geometry, which carries that cost too.
+
+    Read the matrix knowing how many numbers are in it. Thirteen rules across
+    six timeframes is 78 cells; under the null the largest is about +2.5
+    sigma by construction. A timeframe is only "better" for a rule if the gap
+    is large AND the rule is profitable in most of its twelve pair-period
+    cells there.
+    """
+    results = {}
+    for tf in timeframes:
+        print(f"\n{'#' * 78}\n# {tf}\n{'#' * 78}")
+        r = measure(symbols, only, tf, verbose=False)
+        if r:
+            results[tf] = r
+            span = r["span"]
+            print(f"  история {span[0]:%Y-%m-%d} .. {span[1]:%Y-%m-%d}, "
+                  f"спред в среднем {r['drag']:.3f}R за сделку")
+
+    names = [n for n in STRATEGIES if not only or only in n]
+    print("\n" + "═" * 78)
+    print("ПРЕИМУЩЕСТВО НАД СЛУЧАЙНЫМ ВХОДОМ, σ  (в скобках — прибыльных ячеек из 12)")
+    print("═" * 78)
+    head = "  " + "стратегия".ljust(22) + "".join(f"{tf:>13}" for tf in results)
+    print(head)
+    print("  " + "-" * (len(head) - 2))
+    for n in names:
+        row = "  " + n.ljust(22)
+        for tf in results:
+            r = results[tf]["rows"].get(n)
+            if not r or r["sigma"] is None:
+                row += f"{'—':>13}"
+            else:
+                row += f"{r['sigma']:+6.2f} ({r['pos']:2}){'':1}"
+        print(row)
+
+    print("\n" + "═" * 78)
+    print("ЛУЧШИЙ ТАЙМФРЕЙМ ПО КАЖДОЙ СТРАТЕГИИ")
+    print("═" * 78)
+    for n in names:
+        have = [(tf, results[tf]["rows"][n]) for tf in results
+                if results[tf]["rows"].get(n) and results[tf]["rows"][n]["sigma"] is not None]
+        if not have:
+            print(f"  {n:22} — нет сделок ни на одном таймфрейме")
+            continue
+        tf, r = max(have, key=lambda kv: kv[1]["sigma"])
+        verdict = ("годится" if r["sigma"] >= 2.5 and r["pos"] >= 8
+                   else "в пределах шума")
+        print(f"  {n:22} {tf:>4}  {r['sigma']:+5.2f}σ  "
+              f"ожидание {r['st']['exp']:+.3f}R  "
+              f"ячеек {r['pos']}/{r['n_cells']}  — {verdict}")
+    print("\nпорог 'годится' назначен ДО прогона: +2.5σ и не меньше 8 ячеек из 12.")
+    print("78 клеток в таблице; под нулевой гипотезой максимум сам по себе "
+          "даёт около +2.5σ, поэтому одного σ недостаточно.")
     return 0
+
+
+def main(symbols, only, tf_name, do_sweep, timeframes):
+    if not mt5.initialize():
+        print("mt5.initialize failed:", mt5.last_error())
+        return 1
+    rc = sweep(symbols, only, timeframes) if do_sweep \
+        else (0 if measure(symbols, only, tf_name) else 1)
+    mt5.shutdown()
+    return rc
 
 
 if __name__ == "__main__":
@@ -511,5 +774,11 @@ if __name__ == "__main__":
                    help="M5, M15, M30, H1, H4, D1 — как на графике советника. "
                         "65000 баров это ~10.5 лет на H1, но только ~2 года "
                         "на M15, так что период проверки сильно короче")
+    p.add_argument("--sweep", action="store_true",
+                   help="пройти по всем таймфреймам и сказать, какой каждой "
+                        "стратегии подходит лучше")
+    p.add_argument("--timeframes", nargs="*",
+                   default=["M5", "M15", "M30", "H1", "H4", "D1"])
     args = p.parse_args()
-    sys.exit(main(args.symbols, args.only, args.timeframe))
+    sys.exit(main(args.symbols, args.only, args.timeframe,
+                  args.sweep, args.timeframes))
