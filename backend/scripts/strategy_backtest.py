@@ -614,6 +614,41 @@ def fetch(sym, tf, tries=4):
     return None
 
 
+def drop_synthetic_prefix(rates):
+    """Cut the reconstructed history the broker glues onto the front.
+
+    EURUSD D1 comes back with 14416 bars starting 1971-01-04 — 28 years
+    before the euro existed. Those bars carry open == high == low == close
+    and tick_volume == 1: one reconstructed closing price each, carried over
+    from whatever predecessor rate was used, not a bar anyone could trade.
+    7161 of the 14416 are like that. Half the daily sample is fabricated, and
+    the same block appears on H4 at daily spacing.
+
+    A zero-range bar cannot touch a stop or a target inside itself, and its
+    true range is only the gap from the previous close, so ATR collapses and
+    the geometry stops meaning anything. Over that stretch a trend rule can
+    hardly lose — there is no intrabar noise to stop it out. Every "passes"
+    verdict in the first sweep came from D1 and H4, which is precisely where
+    the contamination sits.
+
+    One tick in a bar is the criterion, not a flat range: a real holiday bar
+    can be flat, and judging by range left 589 fabricated bars behind and a
+    start date of 1973. Cutting at the last tick_volume <= 1 leaves zero flat
+    bars and zero single-tick bars on all four pairs. Real history then
+    starts 2007 for EURUSD, 1992 for USDJPY, 2009 for USDCHF; GBPUSD has no
+    synthetic block at all.
+    """
+    last = -1
+    for i, r in enumerate(rates):
+        if r["tick_volume"] <= 1:
+            last = i
+    # A single-tick bar in the recent tail is a quiet session, not fiction;
+    # refusing to cut there keeps a dead weekend from deleting the sample.
+    if last < 0 or last > len(rates) * 0.9:
+        return rates, 0
+    return rates[last + 1:], last + 1
+
+
 def measure(symbols, only, tf_name, verbose=True):
     tf = getattr(mt5, "TIMEFRAME_" + tf_name.upper(), None)
     if tf is None:
@@ -627,6 +662,11 @@ def measure(symbols, only, tf_name, verbose=True):
 
     for sym in symbols:
         rates = fetch(sym, tf)
+        if rates is not None:
+            rates, cut = drop_synthetic_prefix(rates)
+            if cut and verbose:
+                print(f"{sym} {tf_name}: отброшено {cut} восстановленных баров "
+                      f"(O=H=L=C) в начале серии")
         # 65000 bars is ~10.5 years on H1 but only ~2.6 on M15, and on H4 and
         # above the broker simply has less history than the cap. 1500 keeps
         # the daily series usable while still refusing a stub.
