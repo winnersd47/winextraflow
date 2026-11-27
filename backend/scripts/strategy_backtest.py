@@ -418,9 +418,13 @@ def build(rates, info):
     return d
 
 
-def main(symbols, only):
+def main(symbols, only, tf_name):
     if not mt5.initialize():
         print("mt5.initialize failed:", mt5.last_error())
+        return 1
+    tf = getattr(mt5, "TIMEFRAME_" + tf_name.upper(), None)
+    if tf is None:
+        print(f"неизвестный таймфрейм: {tf_name}")
         return 1
 
     random.seed(SEED)
@@ -428,7 +432,7 @@ def main(symbols, only):
     cells = defaultdict(list)          # (strategy) -> list of per-cell totals
 
     for sym in symbols:
-        rates = mt5.copy_rates_from_pos(sym, mt5.TIMEFRAME_H1, 0, MAX_BARS)
+        rates = mt5.copy_rates_from_pos(sym, tf, 0, MAX_BARS)
         if rates is None or len(rates) < 5000:
             print(f"{sym}: недостаточно истории ({mt5.last_error()})")
             continue
@@ -442,8 +446,14 @@ def main(symbols, only):
         start = 120                     # past every warm-up above
         edges = [start + (n - start) * k // PERIODS for k in range(PERIODS + 1)]
 
-        print(f"\n═══ {sym} H1 — {n} баров, {t(0):%Y-%m-%d} .. {t(-1):%Y-%m-%d}, "
-              f"спред {info.spread} п. ═══")
+        # The spread is a fixed cost per trade while the stop scales with ATR,
+        # so a lower timeframe pays the same spread against a smaller risk.
+        # Report the ratio: it is the hurdle any edge has to clear.
+        atr_mid = statistics.fmean(d["atr"][start:])
+        drag = cost / (STOP_ATR_MULT * atr_mid) if atr_mid > 0 else 0.0
+        print(f"\n═══ {sym} {tf_name.upper()} — {n} баров, "
+              f"{t(0):%Y-%m-%d} .. {t(-1):%Y-%m-%d}, спред {info.spread} п. "
+              f"= {drag:.3f}R за сделку ═══")
 
         for k in range(PERIODS):
             a, b = edges[k], edges[k + 1]
@@ -497,5 +507,9 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--symbols", nargs="*", default=SYMBOLS)
     p.add_argument("--only", default="", help="подстрока имени стратегии")
+    p.add_argument("--timeframe", default="H1",
+                   help="M5, M15, M30, H1, H4, D1 — как на графике советника. "
+                        "65000 баров это ~10.5 лет на H1, но только ~2 года "
+                        "на M15, так что период проверки сильно короче")
     args = p.parse_args()
-    sys.exit(main(args.symbols, args.only))
+    sys.exit(main(args.symbols, args.only, args.timeframe))
