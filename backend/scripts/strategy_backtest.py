@@ -39,6 +39,7 @@ import math
 import random
 import statistics
 import sys
+import time
 from collections import defaultdict
 
 import MetaTrader5 as mt5
@@ -591,6 +592,28 @@ def build(rates, info):
     return d
 
 
+def fetch(sym, tf, tries=4):
+    """Bars for a symbol, retrying while the terminal fetches them.
+
+    The terminal downloads history lazily, per symbol and per timeframe. The
+    first request for a timeframe nobody has opened returns NOTHING while the
+    download runs — not fewer bars, nothing — and the sweep read that as "no
+    history" and skipped H4 and D1 entirely. Asked again a moment later the
+    same call returned 50617 H4 bars and 14416 D1.
+
+    So retry the same size rather than stepping down: the limit here is what
+    the broker holds, and copy_rates_from_pos already returns that happily
+    when asked for more.
+    """
+    for attempt in range(tries):
+        rates = mt5.copy_rates_from_pos(sym, tf, 0, MAX_BARS)
+        if rates is not None and len(rates) >= 1500:
+            return rates
+        if attempt + 1 < tries:
+            time.sleep(2.0)            # give the download a moment
+    return None
+
+
 def measure(symbols, only, tf_name, verbose=True):
     tf = getattr(mt5, "TIMEFRAME_" + tf_name.upper(), None)
     if tf is None:
@@ -603,7 +626,7 @@ def measure(symbols, only, tf_name, verbose=True):
     drags, spans = [], []
 
     for sym in symbols:
-        rates = mt5.copy_rates_from_pos(sym, tf, 0, MAX_BARS)
+        rates = fetch(sym, tf)
         # 65000 bars is ~10.5 years on H1 but only ~2.6 on M15, and on H4 and
         # above the broker simply has less history than the cap. 1500 keeps
         # the daily series usable while still refusing a stub.
@@ -712,11 +735,13 @@ def sweep(symbols, only, timeframes):
     for tf in timeframes:
         print(f"\n{'#' * 78}\n# {tf}\n{'#' * 78}")
         r = measure(symbols, only, tf, verbose=False)
-        if r:
-            results[tf] = r
-            span = r["span"]
-            print(f"  история {span[0]:%Y-%m-%d} .. {span[1]:%Y-%m-%d}, "
-                  f"спред в среднем {r['drag']:.3f}R за сделку")
+        if not r or not r["span"]:
+            print(f"  {tf}: истории нет ни по одной паре — таймфрейм пропущен")
+            continue
+        results[tf] = r
+        span = r["span"]
+        print(f"  история {span[0]:%Y-%m-%d} .. {span[1]:%Y-%m-%d}, "
+              f"спред в среднем {r['drag']:.3f}R за сделку")
 
     names = [n for n in STRATEGIES if not only or only in n]
     print("\n" + "═" * 78)
