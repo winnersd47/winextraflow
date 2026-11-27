@@ -89,7 +89,10 @@ void OnTick()
    if(StringLen(candles) == 0)
       return;
 
-   string body = "{" + WefJsonStr("cmd", PublishToPlatform ? "signal" : "analyze") + ","
+   // cmd=signal stores the decision; cmd=analyze only asks for one. With
+   // publication off this must be "analyze", or S7 would keep writing rows
+   // through a path that never consults WefReportSignal.
+   string body = "{" + WefJsonStr("cmd", WefPublishing() ? "signal" : "analyze") + ","
                  + WefJsonStr("auth", BridgeToken) + ","
                  + WefJsonStr("ticker", _Symbol) + ","
                  + WefJsonStr("timeframe", EnumToString(_Period)) + ","

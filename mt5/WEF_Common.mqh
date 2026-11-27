@@ -26,7 +26,7 @@ input string   BridgeToken    = "";            // Shared secret (MT5_BRIDGE_TOKE
 input int      CheckInterval  = 300;           // Seconds between checks
 input double   RiskPercent    = 1.0;           // Risk per trade, % of balance
 input bool     AutoTrade      = false;         // Execute, or only report
-input bool     PublishToPlatform = true;       // Store decisions on the platform
+input bool     PublishToPlatform = false;      // Store decisions on the platform
 input double   StopATRMult    = 2.0;           // Stop distance, in ATR
 input double   TargetATRMult  = 4.0;           // Target distance, in ATR
 input int      ATRPeriod      = 14;
@@ -34,6 +34,33 @@ input int      MagicBase      = 777000;        // Magic number base
 
 datetime g_lastCheck = 0;
 int      g_atrHandle = INVALID_HANDLE;
+
+//+------------------------------------------------------------------+
+//| Publication is off in the code, not only in the input default.   |
+//|                                                                  |
+//| An input is read when an advisor is ATTACHED. The four already   |
+//| running hold PublishToPlatform=true in the terminal's memory,    |
+//| the chart profiles do not store it (expert= is empty in every    |
+//| .chr while the terminal runs), and a recompile does not reset    |
+//| it. Changing the default alone would leave all four writing to   |
+//| the database until someone re-attached them by hand.             |
+//|                                                                  |
+//| The publish path reads this constant instead, and the terminal   |
+//| reloads an advisor the moment its .ex5 changes — so recompiling  |
+//| takes effect on every chart at once, with no GUI step.           |
+//|                                                                  |
+//| Why it is set: strategy_backtest.py, 2026-11-26. None of S1..S6  |
+//| beats its own random control on ten years of H1 across four      |
+//| pairs. There is nothing worth recording until that changes.      |
+//|                                                                  |
+//| To publish again: set this to false and recompile.               |
+//+------------------------------------------------------------------+
+const bool PublishDisabledInCode = true;
+
+bool WefPublishing()
+  {
+   return PublishToPlatform && !PublishDisabledInCode;
+  }
 
 //+------------------------------------------------------------------+
 //| Levels. Stop at 2xATR, target at 4xATR — the same rule the       |
@@ -201,7 +228,7 @@ string WefJsonNum(const string key, const double val, const int digits)
 //+------------------------------------------------------------------+
 string WefReportSignal(const WefSetup &s, const int strategyId, const string name)
   {
-   if(!PublishToPlatform || !s.valid)
+   if(!WefPublishing() || !s.valid)
       return "";
    int d = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
    string body = "{" + WefJsonStr("cmd", "signal") + ","
@@ -332,9 +359,14 @@ bool g_bridgeOk = false;
 
 bool WefCheckBridge()
   {
-   if(!PublishToPlatform)
+   if(!WefPublishing())
      {
-      Print("Мост: PublishToPlatform=false — решения никуда не отправляются");
+      Print("ПУБЛИКАЦИЯ ВЫКЛЮЧЕНА",
+            PublishDisabledInCode
+            ? " в коде (PublishDisabledInCode=true в WEF_Common.mqh) — "
+              "вход советника здесь ничего не решает"
+            : " входом PublishToPlatform=false",
+            ". Решения печатаются в журнал и в базу не идут.");
       return true;                 // nothing to check, and no reason to repeat
      }
    string resp = WefSend("{" + WefJsonStr("cmd", "ping") + ","

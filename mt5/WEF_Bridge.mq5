@@ -46,8 +46,23 @@ input bool     AutoTrade      = false;          // Auto-execute signals (false =
 // true  -> cmd=signal: the decision is stored on the platform, rated, put through
 //          the quality gate and published like any other signal.
 // false -> cmd=analyze: terminal Alert only, nothing leaves the terminal.
-input bool     PublishToPlatform = true;        // Send signals to WinExtraFlow
+input bool     PublishToPlatform = false;       // Send signals to WinExtraFlow
 input ENUM_TIMEFRAMES TF      = PERIOD_H1;      // Timeframe
+
+// Publication is off in the code, not only in the input default. An input is
+// read when the advisor is ATTACHED, so changing the default above leaves an
+// already-running instance publishing until someone re-attaches it by hand —
+// the chart profile does not store the value either. The terminal reloads an
+// advisor as soon as its .ex5 changes, so a recompile turns this off
+// everywhere at once. Mirrors PublishDisabledInCode in WEF_Common.mqh; this
+// advisor does not include that header. To publish again: set to false and
+// recompile.
+const bool PublishDisabledInCode = true;
+
+bool WefPublishing()
+  {
+   return PublishToPlatform && !PublishDisabledInCode;
+  }
 
 // ═══ GLOBALS ═══
 int g_socket = INVALID_HANDLE;
@@ -116,7 +131,7 @@ void AnalyzeCurrentSymbol()
 
    // Build request. "signal" stores the decision on the platform and runs it
    // through the quality gate; "analyze" only returns it to the terminal.
-   string cmd = PublishToPlatform ? "signal" : "analyze";
+   string cmd = WefPublishing() ? "signal" : "analyze";
    string request = "{\"cmd\":\"" + cmd + "\",\"auth\":\"" + BridgeToken +
                     "\",\"ticker\":\"" + ticker +
                     "\",\"timeframe\":\"" + TimeframeToString(TF) +
@@ -166,7 +181,7 @@ void AnalyzeCurrentSymbol()
          " | SL ", DoubleToString(sl, Digits()));
    if(reasoning != "")
       Print("Обоснование: ", reasoning);
-   if(PublishToPlatform)
+   if(WefPublishing())
       Print("Платформа: WEF ", DoubleToString(wef, 0), "% | вердикт ", verdict,
             (reason == "" ? "" : " | " + reason));
 
@@ -174,7 +189,7 @@ void AnalyzeCurrentSymbol()
       return;                               // hold — nothing to do
 
    string alertMsg = "WEF " + action + " " + ticker +
-                     (PublishToPlatform ? " | WEF " + DoubleToString(wef, 0) + "%"
+                     (WefPublishing() ? " | WEF " + DoubleToString(wef, 0) + "%"
                                         : " | conf " + DoubleToString(modelConf * 100, 0) + "%") +
                      " | TP " + DoubleToString(tp, Digits()) +
                      " | SL " + DoubleToString(sl, Digits());
@@ -187,9 +202,10 @@ void AnalyzeCurrentSymbol()
    // itself: `confidence` is a number the model assigns after looking at five
    // indicators, and it has not been shown to mean what it says. When publishing is
    // off there is no gate available, so no automatic trade is placed either.
-   if(!PublishToPlatform)
+   if(!WefPublishing())
    {
-      Print("AutoTrade пропущен: без PublishToPlatform нет вердикта гейта качества.");
+      Print("AutoTrade пропущен: публикация выключена, значит вердикта гейта "
+            "качества нет, а торговать по мнению модели о самой себе нельзя.");
       return;
    }
    if(verdict == "SKIP" || verdict == "")
