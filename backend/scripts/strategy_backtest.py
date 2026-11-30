@@ -58,7 +58,8 @@ SEED = 20261126
 
 # Filled by main() from the command line. Empty `events` means every calendar
 # feature is simply absent, which is the right behaviour when no cache exists.
-NEWS = {"events": [], "before": 30.0, "after": 60.0, "importance": "high"}
+NEWS = {"events": [], "before": 30.0, "after": 60.0, "importance": "high",
+        "start": None}      # first instant the calendar covers
 
 
 def cell_rng(*parts) -> random.Random:
@@ -209,6 +210,9 @@ def attach_calendar(d, rates, symbol, events, before_min, after_min,
     return d
 
 
+_SURPRISE_CACHE = {}
+
+
 def _surprise_z(events):
     """Signed, standardised surprise per release, using only earlier releases.
 
@@ -218,6 +222,12 @@ def _surprise_z(events):
     — and only from the part of it that had already happened, since a scale
     fitted over the whole sample would leak the future into every entry.
     """
+    # The table depends only on the calendar, not on the symbol or timeframe,
+    # and a sweep would otherwise rebuild it twenty-four times.
+    key = id(events)
+    if key in _SURPRISE_CACHE:
+        return _SURPRISE_CACHE[key]
+
     by_series = defaultdict(list)
     for e in nc.tradable(events):
         by_series[(e.currency, e.event)].append(e)
@@ -234,6 +244,7 @@ def _surprise_z(events):
                     z = (diff / sd) * nc.direction_of(e.event)
                     out.setdefault(e.epoch, []).append((cur, z))
             seen.append(diff)
+    _SURPRISE_CACHE[key] = out
     return out
 
 
@@ -698,7 +709,8 @@ def run(entries, d, levels, cost):
         rr = abs(lv[1] - d["o"][i + 1]) / abs(d["o"][i + 1] - lv[0])
         # Entry and exit bars travel with the trade so a result can be sliced
         # by what the calendar was doing, without re-running anything.
-        out.append(Trade(r=r, rr=rr, enter=i + 1, exit=i + held))
+        out.append(Trade(r=r, rr=rr, enter=i + 1, exit=i + held,
+                         hour=int(d["utc"][i + 1] // 3600) % 24))
         busy_until = i + held
     return out
 
@@ -708,6 +720,8 @@ class Trade(NamedTuple):
     rr: float
     enter: int            # bar the position was opened on
     exit: int             # bar it closed on
+    hour: int             # UTC hour of the entry — carried because buckets are
+                          # pooled across symbols, each with its own bar array
 
 
 def stats(rows):
@@ -740,17 +754,36 @@ def split_by_news(trades, d):
       opened_in   the position was opened inside a release window — the thing
                   an entry filter would have prevented
       held_over   it was opened in the clear but a release landed before it
-                  closed — only a flat-before-news rule would prevent that
+                  closed — only a flat-before-news rule would prevent that.
+                  DO NOT read this bucket as a news effect. Spanning a release
+                  requires surviving long enough to reach one, so it selects
+                  trades that did not hit their near stop early, and with a
+                  target twice as far as the stop those survivors reach it
+                  disproportionately often. It comes out strongly positive for
+                  every single rule (S1 on M5: +0.268R over 887 trades against
+                  -0.157R for the clear ones) and that is survivorship, not
+                  news. It is reported because leaving it out would move those
+                  trades into one of the other two buckets and confound those
+                  instead.
       clear       neither
 
     `d["black"]` is already merged, so a position spanning two releases is
     counted once.
+
+    Trades from before the calendar begins are dropped rather than counted as
+    clear. The cache starts in 2015 while H4 history reaches 2002 and D1 1992,
+    so keeping them would stuff the "clear" bucket with a decade of trades
+    whose only distinction is that nobody recorded the news that week — and
+    the filter would look useless by construction.
     """
     black = d.get("black") or []
     utc = d["utc"]
+    floor = NEWS["start"]
     opened_in, held_over, clear = [], [], []
     for t in trades:
         if t.enter >= len(utc):
+            continue
+        if floor is not None and utc[t.enter] < floor:
             continue
         if nc.in_window(utc[t.enter], black):
             opened_in.append(t)
@@ -765,15 +798,64 @@ def split_by_news(trades, d):
 
 def news_verdict(opened_in, held_over, clear):
     """Is a trade opened in a release window measurably worse than one that
-    is not? Returns the gap and how many standard errors it is."""
+    is not? Returns the gap and how many standard errors it is.
+
+    Two gaps, because the raw one is confounded and the confound is large.
+
+    Releases happen at fixed hours — US prints at 12:30/13:30 UTC, euro-zone
+    ones around 09:00 — so "entered inside a window" is very nearly "entered
+    during London or New York", and "clear" is very nearly "entered overnight
+    or during Asia". On H4, where a bar opens every four hours, the partition
+    is almost purely that. The first run of this comparison put 66 of 83 cells
+    on the side of "the window is BETTER", strengthening steadily from -0.1R
+    on M5 to -0.86R on H4 — a gradient far too orderly to be news, and exactly
+    what a session effect looks like.
+
+    `gap_hour` therefore compares in-window trades only against clear trades
+    taken in the SAME hour of the day, and averages those per-hour gaps
+    weighted by how many in-window trades each hour holds. Whatever is left
+    after that is attributable to the release rather than to the clock.
+    """
     a, b = stats(opened_in), stats(clear)
+    out = {"in": a, "held": stats(held_over), "clear": b,
+           "gap": None, "sigma": None, "gap_hour": None, "n_hours": 0}
     if not a or not b:
-        return {"in": a, "held": stats(held_over), "clear": b,
-                "gap": None, "sigma": None}
+        return out
     gap = b["exp"] - a["exp"]            # positive => the window hurts
     se = math.sqrt(a["se"] ** 2 + b["se"] ** 2)
-    return {"in": a, "held": stats(held_over), "clear": b,
-            "gap": gap, "sigma": gap / se if se > 0 else 0.0}
+    out["gap"] = gap
+    out["sigma"] = gap / se if se > 0 else 0.0
+    out.update(_hour_matched_gap(opened_in, clear))
+    return out
+
+
+def _hour_matched_gap(opened_in, clear):
+    """The same gap, computed hour by hour and recombined.
+
+    An hour with no clear trades to compare against contributes nothing rather
+    than being filled in from the pooled average, which would smuggle the
+    session effect back in through the gaps.
+    """
+    def by_hour(trades):
+        out = defaultdict(list)
+        for t in trades:
+            out[t.hour].append(t.r)
+        return out
+
+    ins, cls = by_hour(opened_in), by_hour(clear)
+    num = den = 0.0
+    hours = 0
+    for h, rs in ins.items():
+        other = cls.get(h)
+        if not other:
+            continue
+        gap = statistics.fmean(other) - statistics.fmean(rs)
+        num += gap * len(rs)
+        den += len(rs)
+        hours += 1
+    if den <= 0:
+        return {"gap_hour": None, "n_hours": 0}
+    return {"gap_hour": num / den, "n_hours": hours}
 
 
 def _window_between(a, b, merged):
@@ -955,9 +1037,10 @@ def measure(symbols, only, tf_name, verbose=True):
                 grand[name + " ~контроль"] += ctl
                 if NEWS["events"]:
                     o_in, held, clr = split_by_news(res, d)
-                    news_split[name][0] += o_in
-                    news_split[name][1] += held
-                    news_split[name][2] += clr
+                    buckets = news_split[name]
+                    buckets[0].extend(o_in)
+                    buckets[1].extend(held)
+                    buckets[2].extend(clr)
                 st = stats(res)
                 if st:
                     cells[name].append(st["total"])
@@ -1000,6 +1083,12 @@ def measure(symbols, only, tf_name, verbose=True):
             print(f"ФИЛЬТР НОВОСТЕЙ — окно -{NEWS['before']:g}/+{NEWS['after']:g} мин "
                   f"вокруг релизов важности «{NEWS['importance']}»")
             print("═" * 78)
+            import datetime as _dt
+            cal0 = _dt.datetime.fromtimestamp(NEWS["start"], _dt.timezone.utc)
+            print(f"  только сделки с {cal0:%Y-%m-%d} — раньше календаря нет, и "
+                  f"считать те сделки 'вне окон' значило бы")
+            print("  записать в заслугу фильтру десять лет, про которые просто "
+                  "ничего не известно")
             print("  положительный разрыв = сделки В ОКНЕ хуже, то есть фильтр помогает\n")
             for name, r in out.items():
                 nv = r["news"]
@@ -1012,6 +1101,9 @@ def measure(symbols, only, tf_name, verbose=True):
                 print(line("   вне окон", nv["clear"]))
                 print(f"  {'   ^ разрыв':24} {nv['gap']:+.3f}R  "
                       f"({nv['sigma']:+.2f}σ)")
+                if nv.get("gap_hour") is not None:
+                    print(f"  {'   ^ в том же часе':24} {nv['gap_hour']:+.3f}R  "
+                          f"(сопоставлено часов: {nv['n_hours']})")
                 print()
 
     return {"rows": out,
@@ -1080,9 +1172,68 @@ def sweep(symbols, only, timeframes):
               f"ожидание {r['st']['exp']:+.3f}R  "
               f"ячеек {r['pos']}/{r['n_cells']}  — {verdict}")
     print("\nпорог 'годится' назначен ДО прогона: +2.5σ и не меньше 8 ячеек из 12.")
-    print("78 клеток в таблице; под нулевой гипотезой максимум сам по себе "
-          "даёт около +2.5σ, поэтому одного σ недостаточно.")
+    print(f"{len(names) * len(results)} клеток в таблице; под нулевой гипотезой "
+          f"максимум сам по себе даёт около +2.5σ, поэтому одного σ недостаточно.")
+
+    if NEWS["events"]:
+        news_table(names, results)
     return 0
+
+
+def news_table(names, results):
+    """Does trading through a release cost anything, measured per timeframe.
+
+    This is the question the filter exists to answer, and it is answered by
+    the same trades either way — a rule's own entries split by whether the
+    calendar was busy. No second control, no re-run, so the only thing that
+    differs between the two columns is the news.
+    """
+    print("\n" + "═" * 78)
+    print("СДЕЛКИ В НОВОСТНОМ ОКНЕ ПРОТИВ ОСТАЛЬНЫХ, разрыв в R  "
+          "(+ значит фильтр помогает)")
+    print("═" * 78)
+    head = "  " + "стратегия".ljust(22) + "".join(f"{tf:>13}" for tf in results)
+    print(head)
+    print("  " + "-" * (len(head) - 2))
+
+    raw, hourly, w_raw, w_hour, total = [], [], 0.0, 0.0, 0
+    for n in names:
+        row = "  " + n.ljust(22)
+        for tf in results:
+            r = results[tf]["rows"].get(n)
+            nv = (r or {}).get("news")
+            if not nv or nv["gap"] is None:
+                row += f"{'—':>13}"
+                continue
+            gh = nv.get("gap_hour")
+            cell = f"{nv['gap']:+.2f}/{gh:+.2f}" if gh is not None \
+                else f"{nv['gap']:+.2f}/   —"
+            row += f"{cell:>13}"
+            raw.append(nv["gap"])
+            w_raw += nv["gap"] * nv["in"]["n"]
+            total += nv["in"]["n"]
+            if gh is not None:
+                hourly.append(gh)
+                w_hour += gh * nv["in"]["n"]
+        print(row)
+
+    print("\n  в каждой клетке: сырой разрыв / с поправкой на час суток\n")
+    if not raw:
+        print("  ни одна стратегия не открыла сделок внутри окон — "
+              "сравнивать нечего")
+        return
+    print(f"  сырой:         клеток в пользу фильтра "
+          f"{sum(1 for g in raw if g > 0)} из {len(raw)},  "
+          f"взвешенный разрыв {w_raw / total:+.3f}R")
+    if hourly:
+        print(f"  с поправкой:   клеток в пользу фильтра "
+              f"{sum(1 for g in hourly if g > 0)} из {len(hourly)},  "
+              f"взвешенный разрыв {w_hour / total:+.3f}R")
+    print(f"  всего сделок в окнах: {total}")
+    print("\n  Сырая цифра спутана со временем суток: релизы выходят в "
+          "фиксированные часы,\n  поэтому 'в окне' почти совпадает с 'в лондонскую "
+          "или нью-йоркскую сессию', а\n  'вне окон' — с азиатской и ночью. "
+          "Сравнение внутри одного часа убирает это.")
 
 
 def load_news(before, after, importance):
@@ -1099,7 +1250,8 @@ def load_news(before, after, importance):
         print("Скачать:  py -3.13 scripts/news_fetch.py --from 2015-01")
         return
     NEWS.update(events=events, before=float(before), after=float(after),
-                importance=importance)
+                importance=importance,
+                start=min(e.epoch for e in events))
     cov = nc.coverage(events)
     print(f"Календарь: {cov['count']} событий, {cov['first'][:10]} .. "
           f"{cov['last'][:10]}; важных {cov['high']}, "

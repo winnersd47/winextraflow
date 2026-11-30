@@ -332,6 +332,27 @@ def server_to_utc(naive_epoch: float, tz=None) -> float:
     return wall.replace(tzinfo=tz).timestamp()
 
 
+def utc_to_server(utc_epoch: float, tz=None) -> float:
+    """The inverse: a true UTC instant as the epoch MetaTrader labels it with.
+
+    Needed because `copy_ticks_range` and `copy_rates_range` read the datetime
+    they are given as UTC and then compare it against stamps that are really
+    server wall clock. Asking for ticks "at 13:30 UTC" therefore lands two or
+    three hours away from the release unless the request is converted first.
+    """
+    tz = tz or _EET
+    if tz is None:                    # pragma: no cover - no tzdata available
+        return utc_epoch + 2 * 3600
+    wall = datetime.fromtimestamp(utc_epoch, tz)
+    return wall.replace(tzinfo=timezone.utc).timestamp()
+
+
+def server_dt(utc_dt: datetime, tz=None) -> datetime:
+    """`utc_to_server` for a datetime, ready to hand to MetaTrader."""
+    return datetime.fromtimestamp(utc_to_server(utc_dt.timestamp(), tz),
+                                  timezone.utc)
+
+
 # ── Which calendar belongs to which instrument ─────────────────────────────
 
 def currencies_for(symbol: str) -> set[str]:
@@ -532,6 +553,7 @@ def coverage(events: list[Event]) -> dict:
 
 __all__ = [
     "Event", "STORE_PATH", "fetch_month", "fetch_range", "save", "load",
-    "server_to_utc", "currencies_for", "windows", "in_window",
+    "server_to_utc", "utc_to_server", "server_dt",
+    "currencies_for", "windows", "in_window",
     "parse_value", "direction_of", "tradable", "coverage", "DIRECTION",
 ]

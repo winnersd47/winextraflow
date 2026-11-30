@@ -137,6 +137,27 @@ def test_server_offset_follows_daylight_saving():
     assert nc.server_to_utc(summer) == utc(2026, 7, 15, 9, 0).timestamp()
 
 
+def test_utc_to_server_is_the_exact_inverse():
+    """`copy_ticks_range` reads its arguments as UTC and then compares them
+    against stamps that are really server wall clock. Asking for ticks "at
+    13:30 UTC" without converting lands two hours from the release and reports
+    a flat spread across a print — which is what happened before this existed.
+    """
+    for month in (1, 7):
+        t = utc(2026, month, 15, 13, 30).timestamp()
+        assert nc.server_to_utc(nc.utc_to_server(t)) == pytest.approx(t)
+        assert nc.utc_to_server(nc.server_to_utc(t)) == pytest.approx(t)
+
+
+def test_utc_to_server_shifts_the_right_way():
+    """A release at 13:30 UTC is 15:30 on an EET server in winter, 16:30 in
+    summer. The wrong sign would be a four- or six-hour error, not two."""
+    w = nc.server_dt(utc(2026, 1, 15, 13, 30))
+    s = nc.server_dt(utc(2026, 7, 15, 13, 30))
+    assert (w.hour, w.minute) == (15, 30)
+    assert (s.hour, s.minute) == (16, 30)
+
+
 def test_offset_differs_between_seasons():
     w = utc(2026, 1, 15, 12).timestamp() - nc.server_to_utc(utc(2026, 1, 15, 12).timestamp())
     s = utc(2026, 7, 15, 12).timestamp() - nc.server_to_utc(utc(2026, 7, 15, 12).timestamp())
