@@ -40,14 +40,35 @@ import random
 import statistics
 import sys
 import time
+import zlib
 from collections import defaultdict
+from pathlib import Path
+from typing import NamedTuple
 
 import MetaTrader5 as mt5
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app.services import news_calendar as nc  # noqa: E402
 
 SYMBOLS = ["EURUSD", "GBPUSD", "USDCHF", "USDJPY"]
 MAX_BARS = 65_000          # the terminal refuses more than this in one request
 PERIODS = 3
 SEED = 20261126
+
+
+# Filled by main() from the command line. Empty `events` means every calendar
+# feature is simply absent, which is the right behaviour when no cache exists.
+NEWS = {"events": [], "before": 30.0, "after": 60.0, "importance": "high"}
+
+
+def cell_rng(*parts) -> random.Random:
+    """A generator that depends only on which cell this is.
+
+    crc32 rather than hash(): Python randomises string hashing per process, so
+    hash-seeded draws would differ between runs of the same command.
+    """
+    key = "|".join(str(p) for p in parts).encode("utf-8")
+    return random.Random(SEED ^ zlib.crc32(key))
 
 # WEF_Common.mqh
 STOP_ATR_MULT, TARGET_ATR_MULT, ATR_PERIOD = 2.0, 4.0, 14
@@ -157,6 +178,136 @@ def rolling_extremes(h, l, window, skip=1):
         hi[i] = max(h[a:b])
         lo[i] = min(l[a:b])
     return hi, lo
+
+
+# ────────────────────────────── the calendar ───────────────────────────
+#
+# Two separate questions, deliberately kept apart:
+#
+#   1. Are the trades a rule opens around a scheduled release worse than the
+#      ones it opens away from them? That is answered by PARTITIONING a rule's
+#      own trades, not by re-running it filtered — the trades are the same
+#      trades, so the comparison carries no extra multiple-comparison cost and
+#      no new control is needed.
+#   2. Can the release itself be traded? That is a rule like any other and gets
+#      the same random control as S1..S6.
+
+MIN_SURPRISE_HISTORY = 8        # prior releases needed before a z-score means anything
+
+
+def attach_calendar(d, rates, symbol, events, before_min, after_min,
+                    importance="high"):
+    """Put UTC bar times, blackout windows and release surprises onto `d`.
+
+    Bars are stamped in the broker's wall clock; the calendar is UTC. The
+    conversion is DST-aware because MetaQuotes-Demo runs EET and a fixed +2
+    would misplace every summer window by an hour.
+    """
+    d["utc"] = [nc.server_to_utc(int(r["time"])) for r in rates]
+    d["black"] = nc.windows(events, symbol, before_min, after_min, importance)
+    d["surprise"] = _surprise_sides(d, symbol, events)
+    return d
+
+
+def _surprise_z(events):
+    """Signed, standardised surprise per release, using only earlier releases.
+
+    A surprise is only large relative to how much this particular series
+    usually misses by: 20K on payrolls is ordinary, 20K on a rate decision is
+    inconceivable. The scale therefore comes from the same event's own history
+    — and only from the part of it that had already happened, since a scale
+    fitted over the whole sample would leak the future into every entry.
+    """
+    by_series = defaultdict(list)
+    for e in nc.tradable(events):
+        by_series[(e.currency, e.event)].append(e)
+
+    out = {}
+    for (cur, _name), group in by_series.items():
+        group.sort(key=lambda e: e.ts)
+        seen = []
+        for e in group:
+            diff = nc.parse_value(e.actual) - nc.parse_value(e.forecast)
+            if len(seen) >= MIN_SURPRISE_HISTORY:
+                sd = statistics.pstdev(seen)
+                if sd > 0:
+                    z = (diff / sd) * nc.direction_of(e.event)
+                    out.setdefault(e.epoch, []).append((cur, z))
+            seen.append(diff)
+    return out
+
+
+def _surprise_sides(d, symbol, events):
+    """Per bar: the side implied by releases that landed during that bar.
+
+    A release inside bar i can first be acted on at the open of bar i+1, which
+    is where this harness enters anyway. Two releases in the same bar pulling
+    opposite ways cancel — if EUR and USD both surprise upward, EURUSD has no
+    directional case and the honest answer is no trade.
+    """
+    zmap = _surprise_z(events)
+    if not zmap:
+        return [0.0] * len(d["c"])
+
+    base, quote = symbol[:3].upper(), symbol[3:6].upper()
+    stamps = sorted(zmap)
+    out = [0.0] * len(d["c"])
+    utc = d["utc"]
+    j = 0
+    for i in range(len(utc) - 1):
+        lo, hi = utc[i], utc[i + 1]
+        while j < len(stamps) and stamps[j] < lo:
+            j += 1
+        k, net = j, 0.0
+        while k < len(stamps) and stamps[k] < hi:
+            for cur, z in zmap[stamps[k]]:
+                # A stronger base currency lifts the pair; a stronger quote
+                # currency pushes it down. Both can fire on the same bar.
+                if cur == base:
+                    net += z
+                elif cur == quote:
+                    net -= z
+            k += 1
+        out[i] = net
+    return out
+
+
+def news_surprise(i, d, min_z=1.0):
+    """ID: the calendar. Trade the direction a surprise implies.
+
+    This is the "we understand how the news will land" rule the project asked
+    for, written as literally as it can honestly be written: only releases on
+    `news_calendar.DIRECTION` are eligible, so the sign is stated in advance
+    rather than fitted, and the size of the miss is measured against that
+    series' own history.
+
+    What it cannot model, and what makes every number it produces optimistic:
+    entry is at the next bar's open, up to five minutes after the print on M5,
+    whereas the real move is over in seconds and the spread widens several-fold
+    across the release. A measured edge here is an upper bound on a live one.
+    """
+    z = d["surprise"][i]
+    if z >= min_z:
+        return "buy"
+    if z <= -min_z:
+        return "sell"
+    return None
+
+
+def news_surprise_strong(i, d):
+    """The same rule, only for misses of two standard deviations or more."""
+    return news_surprise(i, d, min_z=2.0)
+
+
+def news_fade(i, d, min_z=1.0):
+    """The opposite bet: the first move overshoots and comes back.
+
+    Included because it costs one line and because it is the standard retort to
+    the rule above. If both sides of the same coin score alike, neither is an
+    edge — that symmetry is the cheapest test available here.
+    """
+    side = news_surprise(i, d, min_z)
+    return None if side is None else ("sell" if side == "buy" else "buy")
 
 
 # ───────────────────────────── strategies ──────────────────────────────
@@ -471,6 +622,9 @@ STRATEGIES = {
     "S5 Multi-Indicator": (s5, default_levels),
     "S6 Stat (z-score)":  (s6, default_levels),
     "S6 +устойчивость":   (s6_persistent, default_levels),
+    "N1 по неожиданности": (news_surprise, default_levels),
+    "N2 неожид. >=2σ":     (news_surprise_strong, default_levels),
+    "N3 против новости":   (news_fade, default_levels),
 }
 
 
@@ -541,22 +695,32 @@ def run(entries, d, levels, cost):
         if got is None:
             continue
         r, held = got
-        out.append((r, abs(lv[1] - d["o"][i + 1]) / abs(d["o"][i + 1] - lv[0])))
+        rr = abs(lv[1] - d["o"][i + 1]) / abs(d["o"][i + 1] - lv[0])
+        # Entry and exit bars travel with the trade so a result can be sliced
+        # by what the calendar was doing, without re-running anything.
+        out.append(Trade(r=r, rr=rr, enter=i + 1, exit=i + held))
         busy_until = i + held
     return out
+
+
+class Trade(NamedTuple):
+    r: float
+    rr: float
+    enter: int            # bar the position was opened on
+    exit: int             # bar it closed on
 
 
 def stats(rows):
     if not rows:
         return None
-    rs = [r for r, _ in rows]
+    rs = [t.r for t in rows]
     n = len(rs)
     wins = sum(1 for r in rs if r > 0)
     exp = statistics.fmean(rs)
     sd = statistics.pstdev(rs) if n > 1 else 0.0
     se = sd / math.sqrt(n) if n else 0.0
     return {"n": n, "wr": wins / n, "exp": exp, "se": se, "total": sum(rs),
-            "rr": statistics.fmean([q for _, q in rows])}
+            "rr": statistics.fmean([t.rr for t in rows])}
 
 
 def line(label, st):
@@ -565,6 +729,63 @@ def line(label, st):
     return (f"  {label:24} {st['n']:5}  точность {st['wr']:5.1%}  "
             f"ожидание {st['exp']:+6.3f}R ±{1.96 * st['se']:.3f}  "
             f"итого {st['total']:+8.1f}R  R:R {st['rr']:.2f}")
+
+
+def split_by_news(trades, d):
+    """Partition a rule's trades by what the calendar was doing.
+
+    Three buckets, because "don't trade in the noise" can mean two different
+    rules and they are worth separating:
+
+      opened_in   the position was opened inside a release window — the thing
+                  an entry filter would have prevented
+      held_over   it was opened in the clear but a release landed before it
+                  closed — only a flat-before-news rule would prevent that
+      clear       neither
+
+    `d["black"]` is already merged, so a position spanning two releases is
+    counted once.
+    """
+    black = d.get("black") or []
+    utc = d["utc"]
+    opened_in, held_over, clear = [], [], []
+    for t in trades:
+        if t.enter >= len(utc):
+            continue
+        if nc.in_window(utc[t.enter], black):
+            opened_in.append(t)
+            continue
+        end = utc[min(t.exit, len(utc) - 1)]
+        if _window_between(utc[t.enter], end, black):
+            held_over.append(t)
+        else:
+            clear.append(t)
+    return opened_in, held_over, clear
+
+
+def news_verdict(opened_in, held_over, clear):
+    """Is a trade opened in a release window measurably worse than one that
+    is not? Returns the gap and how many standard errors it is."""
+    a, b = stats(opened_in), stats(clear)
+    if not a or not b:
+        return {"in": a, "held": stats(held_over), "clear": b,
+                "gap": None, "sigma": None}
+    gap = b["exp"] - a["exp"]            # positive => the window hurts
+    se = math.sqrt(a["se"] ** 2 + b["se"] ** 2)
+    return {"in": a, "held": stats(held_over), "clear": b,
+            "gap": gap, "sigma": gap / se if se > 0 else 0.0}
+
+
+def _window_between(a, b, merged):
+    """Does any merged window overlap the open interval (a, b]?"""
+    lo, hi = 0, len(merged)
+    while lo < hi:                       # first window whose end is past `a`
+        mid = (lo + hi) // 2
+        if merged[mid][1] < a:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo < len(merged) and merged[lo][0] <= b
 
 
 # ──────────────────────────────── main ─────────────────────────────────
@@ -589,6 +810,11 @@ def build(rates, info):
     d["sq_hi"], d["sq_lo"] = rolling_extremes(d["h"], d["l"], 20, skip=2)
     # The window as it was deployed: it contained the breaking bar.
     d["sq_hi_old"], d["sq_lo_old"] = rolling_extremes(d["h"], d["l"], 20, skip=1)
+    # Calendar-free defaults, so a run without a cache produces "no trades" for
+    # the news rules rather than a KeyError halfway through a sweep.
+    d["utc"] = [float(r["time"]) for r in rates]
+    d["black"] = []
+    d["surprise"] = [0.0] * len(c)
     return d
 
 
@@ -655,9 +881,9 @@ def measure(symbols, only, tf_name, verbose=True):
         print(f"неизвестный таймфрейм: {tf_name}")
         return None
 
-    random.seed(SEED)                  # same draws for every timeframe
     grand = defaultdict(list)
     cells = defaultdict(list)          # (strategy) -> list of per-cell totals
+    news_split = defaultdict(lambda: ([], [], []))   # opened_in / held_over / clear
     drags, spans = [], []
 
     for sym in symbols:
@@ -677,6 +903,9 @@ def measure(symbols, only, tf_name, verbose=True):
         info = mt5.symbol_info(sym)
         cost = info.spread * info.point
         d = build(rates, info)
+        if NEWS["events"]:
+            attach_calendar(d, rates, sym, NEWS["events"],
+                            NEWS["before"], NEWS["after"], NEWS["importance"])
 
         import datetime as dt
         t = lambda k: dt.datetime.fromtimestamp(int(rates[k]["time"]), dt.timezone.utc)
@@ -708,13 +937,27 @@ def measure(symbols, only, tf_name, verbose=True):
                 res = run(sig, d, levels, cost)
 
                 # Control: same count, same geometry, random bars and sides.
+                #
+                # The draws come from an RNG seeded per cell rather than from
+                # one shared stream. With a shared stream the control depended
+                # on how many strategies were in the run, so the same rule on
+                # the same bars scored +3.37σ inside a full sweep and +5.54σ
+                # when run alone — the strategy's own trades were identical and
+                # only its yardstick had moved. Per-cell seeding makes a cell
+                # reproducible on its own.
+                rng = cell_rng(name, sym, tf_name, k)
                 pool = list(range(a, b - 1))
-                picks = random.sample(pool, min(len(sig), len(pool))) if sig else []
-                ctl = run(sorted((i, random.choice(("buy", "sell"))) for i in picks),
+                picks = rng.sample(pool, min(len(sig), len(pool))) if sig else []
+                ctl = run(sorted((i, rng.choice(("buy", "sell"))) for i in picks),
                           d, levels, cost)
 
                 grand[name] += res
                 grand[name + " ~контроль"] += ctl
+                if NEWS["events"]:
+                    o_in, held, clr = split_by_news(res, d)
+                    news_split[name][0] += o_in
+                    news_split[name][1] += held
+                    news_split[name][2] += clr
                 st = stats(res)
                 if st:
                     cells[name].append(st["total"])
@@ -732,9 +975,11 @@ def measure(symbols, only, tf_name, verbose=True):
             edge = st["exp"] - ct["exp"]
             se = math.sqrt(st["se"] ** 2 + ct["se"] ** 2)
             sigma = edge / se if se > 0 else 0.0
+        o_in, held, clr = news_split[name]
         out[name] = {"st": st, "ct": ct, "edge": edge, "sigma": sigma,
                      "pos": sum(1 for x in cells[name] if x > 0),
-                     "n_cells": len(cells[name])}
+                     "n_cells": len(cells[name]),
+                     "news": news_verdict(o_in, held, clr)}
 
     if verbose:
         print("\n" + "═" * 78)
@@ -749,6 +994,25 @@ def measure(symbols, only, tf_name, verbose=True):
                       f"{r['pos']} из {r['n_cells']}")
             print()
         print("при цели ровно вдвое дальше стопа безубыточная точность — 33.3%")
+
+        if NEWS["events"]:
+            print("\n" + "═" * 78)
+            print(f"ФИЛЬТР НОВОСТЕЙ — окно -{NEWS['before']:g}/+{NEWS['after']:g} мин "
+                  f"вокруг релизов важности «{NEWS['importance']}»")
+            print("═" * 78)
+            print("  положительный разрыв = сделки В ОКНЕ хуже, то есть фильтр помогает\n")
+            for name, r in out.items():
+                nv = r["news"]
+                if not nv or nv["gap"] is None:
+                    print(f"  {name:24} — не с чем сравнивать")
+                    continue
+                print(f"  {name}")
+                print(line("   в окне релиза", nv["in"]))
+                print(line("   держалась через", nv["held"]))
+                print(line("   вне окон", nv["clear"]))
+                print(f"  {'   ^ разрыв':24} {nv['gap']:+.3f}R  "
+                      f"({nv['sigma']:+.2f}σ)")
+                print()
 
     return {"rows": out,
             "drag": statistics.fmean(drags) if drags else 0.0,
@@ -821,7 +1085,33 @@ def sweep(symbols, only, timeframes):
     return 0
 
 
-def main(symbols, only, tf_name, do_sweep, timeframes):
+def load_news(before, after, importance):
+    """Put the calendar into NEWS, and say plainly what was found.
+
+    Silence here would be the worst outcome: a sweep that quietly measured no
+    news effect because the cache was missing looks exactly like a sweep that
+    measured no news effect because there is none.
+    """
+    events = nc.load()
+    if not events:
+        print(f"Календарь не найден ({nc.STORE_PATH}). Новостные правила и "
+              f"разбиение по окнам пропущены.")
+        print("Скачать:  py -3.13 scripts/news_fetch.py --from 2015-01")
+        return
+    NEWS.update(events=events, before=float(before), after=float(after),
+                importance=importance)
+    cov = nc.coverage(events)
+    print(f"Календарь: {cov['count']} событий, {cov['first'][:10]} .. "
+          f"{cov['last'][:10]}; важных {cov['high']}, "
+          f"с направлением {cov['tradable']}")
+    print(f"Окно блэкаута: -{float(before):g} / +{float(after):g} мин "
+          f"вокруг релизов важности «{importance}»")
+
+
+def main(symbols, only, tf_name, do_sweep, timeframes,
+         before, after, importance, no_news):
+    if not no_news:
+        load_news(before, after, importance)
     if not mt5.initialize():
         print("mt5.initialize failed:", mt5.last_error())
         return 1
@@ -844,6 +1134,18 @@ if __name__ == "__main__":
                         "стратегии подходит лучше")
     p.add_argument("--timeframes", nargs="*",
                    default=["M5", "M15", "M30", "H1", "H4", "D1"])
+    p.add_argument("--news-before", default=30.0, type=float,
+                   help="минут до релиза, с которых начинается окно (30)")
+    p.add_argument("--news-after", default=60.0, type=float,
+                   help="минут после релиза, которыми окно кончается (60)")
+    p.add_argument("--news-importance", default="high",
+                   choices=["high", "medium"],
+                   help="'high' — только важнейшие релизы; 'medium' добавляет "
+                        "средние и расширяет блэкаут в несколько раз")
+    p.add_argument("--no-news", action="store_true",
+                   help="не загружать календарь вовсе")
     args = p.parse_args()
     sys.exit(main(args.symbols, args.only, args.timeframe,
-                  args.sweep, args.timeframes))
+                  args.sweep, args.timeframes,
+                  args.news_before, args.news_after, args.news_importance,
+                  args.no_news))

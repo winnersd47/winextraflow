@@ -156,3 +156,64 @@ def test_single_element_copies_stay_exempt():
     """WefATR copies one value; demanding AS_SERIES there would be noise."""
     ok = "   if(CopyBuffer(g_atrHandle, 0, 0, 1, buf) < 1)\n      return 0.0;"
     assert [c[2] for c in _copy_calls(ok)] == ["1"]
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Every path that sends an order consults the news gate
+# ═══════════════════════════════════════════════════════════════════════
+#
+# S1..S6 reach the market through WefAct, so one check there covers all six.
+# S7 does not: it executes inline, because cmd=signal has already stored the
+# decision and WefAct would report it twice. That exception is exactly how an
+# advisor ends up outside a filter everyone assumes is global — S7 was the one
+# advisor still trading through releases until the gate was added to it by
+# hand. This finds the next such path at the source, before it runs.
+
+ORDER_SENDERS = [p for p in SOURCES
+                 if "OrderSend(" in p.read_text(encoding="utf-8", errors="replace")]
+
+
+def test_at_least_one_source_sends_orders():
+    """If the scan finds nothing, the check below passes vacuously."""
+    assert ORDER_SENDERS, "ни один исходник не вызывает OrderSend — проверка слепа"
+
+
+@pytest.mark.parametrize("src", ORDER_SENDERS, ids=lambda p: p.name)
+def test_order_paths_check_the_news_gate(src: Path):
+    text = src.read_text(encoding="utf-8", errors="replace")
+    assert "WefNewsBlackout(" in text, (
+        f"{src.name} выставляет ордер, но не спрашивает WefNewsBlackout — "
+        f"этот советник будет торговать сквозь релизы, пока остальные стоят"
+    )
+
+
+def test_the_gate_runs_before_the_order_not_after(src=None):
+    """A gate consulted after OrderSend would block nothing.
+
+    Checked by position in the file: in every order-sending source the first
+    WefNewsBlackout call must come before the first OrderSend.
+    """
+    for path in ORDER_SENDERS:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        gate = text.index("WefNewsBlackout(")
+        order = text.index("OrderSend(")
+        assert gate < order, (
+            f"{path.name}: WefNewsBlackout вызывается после OrderSend"
+        )
+
+
+def test_the_gate_distinguishes_unreadable_from_empty():
+    """"Could not check" must not be returned as "nothing scheduled".
+
+    CalendarValueHistory answers -1 on failure and 0 when a window is simply
+    quiet. Reading one as the other turns the filter off silently — the exact
+    failure shape this project keeps paying for.
+    """
+    text = (MT5_DIR / "WEF_Common.mqh").read_text(encoding="utf-8",
+                                                  errors="replace")
+    assert "if(n < 0)" in text, (
+        "WefNewsHitFor должен отличать ошибку календаря (-1) от пустого окна (0)"
+    )
+    assert "MQL_TESTER" in text, (
+        "поведение при недоступном календаре должно отличаться в тестере"
+    )

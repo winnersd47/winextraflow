@@ -85,6 +85,16 @@ void OnTick()
    if(!WefDue() || WefHasPosition(7))
       return;
 
+   // S7 executes directly rather than through WefAct, so it needs its own
+   // call to the gate — otherwise the one advisor that asks a model for its
+   // decision would be the only one still trading through releases.
+   string newsWhy;
+   if(WefNewsBlackout(newsWhy))
+     {
+      Print("ML/AI [7] ", _Symbol, " — ПРОПУСК, новостное окно: ", newsWhy);
+      return;
+     }
+
    string candles = CandlesJson(CandleCount);
    if(StringLen(candles) == 0)
       return;
