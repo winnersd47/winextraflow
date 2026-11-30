@@ -91,6 +91,26 @@ def _count_errors(fname: str) -> tuple[int, str]:
     return len(hits), (hits[-1][:160] if hits else "")
 
 
+# Human-readable labels/statuses so the report reads like a status, not a log dump.
+_LOG_LABEL = {"poller.log": "Парсинг", "monitor.log": "Контроль TP/SL", "content.log": "Контент"}
+_ST_RU = {"down": "недоступен", "degraded": "нестабилен"}
+_OVERALL_RU = {"healthy": "в норме", "degraded": "есть замедления", "critical": "есть сбои"}
+
+
+def _human_cause(last: str) -> str:
+    """Classify a raw error line into a short human cause (no tracebacks/paths shown)."""
+    low = last.lower()
+    if any(k in low for k in ("httpx", "httpcore", "timeout", "timed out", "connect", "network", "ssl")):
+        return "сеть/таймаут"
+    if any(k in low for k in ("unauthorized", "401", "403", "revoked", "auth", "session")):
+        return "доступ/авторизация"
+    if any(k in low for k in ("sqlalchemy", "operationalerror", "database", "deadlock")):
+        return "база данных"
+    if any(k in low for k in ("json", "decode", "parse", "keyerror", "valueerror")):
+        return "разбор данных"
+    return "ошибка выполнения"
+
+
 async def main():
     quiet = "--quiet" in sys.argv
     now = datetime.now(timezone.utc)
@@ -98,30 +118,34 @@ async def main():
     problems: list[str] = []
     lines: list[str] = [f"🩺 <b>Watchdog — {now.strftime('%d.%m.%Y %H:%M')} UTC</b>", ""]
 
-    # ── 1. Job freshness ──
-    lines.append("<b>Задачи планировщика:</b>")
+    # ── 1. Job freshness ── (healthy jobs collapse to one line; only problems listed)
+    lines.append("<b>Задачи:</b>")
+    ok_jobs, job_problems = 0, []
     for label, (fname, max_age) in JOBS.items():
         age = _log_age_hours(fname)
         if age is None:
-            lines.append(f"  ❔ {label} — лог не найден")
-            problems.append(f"{label}: нет лога ({fname})")
+            job_problems.append(f"  ❔ {label} — не запускалась (нет лога)")
+            problems.append(f"{label}: не запускалась")
         elif age > max_age:
-            lines.append(f"  🔴 {label} — не запускалась {age:.1f} ч")
-            problems.append(f"{label}: молчит {age:.1f} ч (порог {max_age} ч)")
+            job_problems.append(f"  🔴 {label} — молчит {age:.1f} ч")
+            problems.append(f"{label}: молчит {age:.1f} ч")
         else:
-            lines.append(f"  ✅ {label} — {age:.1f} ч назад")
+            ok_jobs += 1
+    if ok_jobs:
+        lines.append(f"  ✅ Работают штатно: {ok_jobs} из {len(JOBS)}")
+    lines += job_problems
 
-    # ── 2. Errors in logs ──
+    # ── 2. Errors in logs ── (human cause, no raw traceback/path dump)
     err_lines = []
     for label, (fname, _) in JOBS.items():
         cnt, last = _count_errors(fname)
         if cnt:
-            err_lines.append(f"  ⚠️ {fname}: {cnt} ошибок")
-            if last:
-                err_lines.append(f"     <code>{last}</code>")
-            problems.append(f"{fname}: {cnt} ошибок")
+            who = _LOG_LABEL.get(fname, fname)
+            cause = f" — {_human_cause(last)}" if last else ""
+            err_lines.append(f"  ⚠️ {who}: {cnt} ошиб.{cause}")
+            problems.append(f"{who}: {cnt} ошиб.{cause}")
     if err_lines:
-        lines += ["", "<b>Ошибки в логах:</b>"] + err_lines
+        lines += ["", "<b>Ошибки за последний запуск:</b>"] + err_lines
 
     # ── 3. Pipeline output (24h) ──
     async with async_session() as db:
@@ -157,13 +181,14 @@ async def main():
         from app.services.health_monitor import health_monitor
         rep = await health_monitor.check_all()
         icon = {"healthy": "✅", "degraded": "⚠️", "critical": "🔴"}.get(rep["overall"], "❔")
-        lines += ["", f"<b>Источники данных:</b> {icon} {rep['overall']}",
-                  f"  Живых {rep['healthy']} · деградация {rep['degraded']} · недоступно {rep['down']}"]
+        lines += ["", f"<b>Источники данных:</b> {icon} {_OVERALL_RU.get(rep['overall'], rep['overall'])}",
+                  f"  В норме {rep['healthy']} · нестабильны {rep['degraded']} · недоступны {rep['down']}"]
         # health_monitor reports "ok" / "degraded" / "down" — only the last two matter
         for key, s in rep["sources"].items():
             if s["status"] in ("down", "degraded"):
-                lines.append(f"  {'🔴' if s['status'] == 'down' else '⚠️'} {s['name']}: {s['status']}")
-                problems.append(f"источник {s['name']}: {s['status']}")
+                st_ru = _ST_RU.get(s["status"], s["status"])
+                lines.append(f"  {'🔴' if s['status'] == 'down' else '⚠️'} {s['name']}: {st_ru}")
+                problems.append(f"{s['name']}: {st_ru}")
     except Exception as e:
         lines += ["", f"<b>Источники:</b> проверка не удалась — {e}"]
 
@@ -288,4 +313,5 @@ async def _deliver_via_account(text: str) -> bool:
         return False
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
