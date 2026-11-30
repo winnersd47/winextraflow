@@ -34,9 +34,19 @@ from app.database import async_session
 from app.models.signal import Signal, SignalStatus, SignalAction
 from app.services.live_price import check_signal_status, stale_tolerance
 from app.services.signal_quality import SEED_MARKERS, is_seed_signal
-from app.services.signal_chart import PLATFORM_URL
+from app.services.signal_chart import PLATFORM_URL, track_record_link
 
 TOKEN = os.getenv("BOT_TOKEN", "") or settings.telegram_bot_token
+
+# The journal line, resolved once per run.
+#
+# `_result_post` is synchronous and runs once per closed signal, so checking
+# the site inside it would mean one HTTP request per post. Resolving it at the
+# start of the run costs one request and still prevents the thing it is for:
+# on 2026-11-30 every result post carried a link to a host answering
+# "402 Payment required". The fallback below is what goes out if main() never
+# sets it — a bare promise with no link, rather than a broken one.
+RECORD_LINE = ("📓 Все сделки, включая убыточные: публикуем здесь же в канале.")
 
 # The stale-entry threshold is per market (see live_price.STALE_TOLERANCE) — 10%
 # for everything let week-old crypto signals pass as fresh.
@@ -121,7 +131,7 @@ def _result_post(s, pnl: float, won: bool, for_vip: bool) -> str:
         out += ["", "💎 Полный сетап (вход, цель, стоп) был в VIP.",
                 "Самые сильные сигналы публикуются только там."]
 
-    out += ["", f"📓 Все сделки, включая убыточные: {PLATFORM_URL}/track-record",
+    out += ["", RECORD_LINE,
             "⚠️ Не является инвестиционной рекомендацией.", "#результат #WinExtraFlow"]
     return "\n".join(out)
 
@@ -363,6 +373,16 @@ async def _legacy_unused():
                 await send_update(text)
 
 
+async def _refresh_record_line():
+    """Re-resolve the journal link. In --loop mode a run can last days, so the
+    site coming back (or going down) has to be picked up between passes."""
+    global RECORD_LINE
+    RECORD_LINE = await track_record_link()
+    if "track-record" not in RECORD_LINE:
+        print(f"! САЙТ НЕДОСТУПЕН: {PLATFORM_URL}/track-record — "
+              f"ссылка в посты не пойдёт")
+
+
 async def main():
     args = sys.argv[1:]
 
@@ -371,9 +391,11 @@ async def main():
         interval = int(args[idx + 1]) if idx + 1 < len(args) else 300
         print(f"Monitoring loop: every {interval}s ({interval//60} min)")
         while True:
+            await _refresh_record_line()
             await check_all()
             await asyncio.sleep(interval)
     else:
+        await _refresh_record_line()
         await check_all()
 
 

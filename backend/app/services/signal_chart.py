@@ -61,6 +61,36 @@ PLATFORM_ACCESS_NOTE = (
     "полный текст публикуем здесь же, в канале."
 )
 
+
+async def track_record_link(label: str = "📓 Все сделки, включая убыточные",
+                            timeout: float = 10.0) -> str:
+    """That label plus the journal URL — or an honest substitute if it is down.
+
+    On 2026-11-30 three separate broadcasts carried this link while the host
+    answered `402 Payment required / DEPLOYMENT_DISABLED`: the morning digest,
+    the results post and the onboarding message. A post that promises "every
+    trade, including the losing ones" and then opens a billing error costs
+    more trust than making no promise at all, so the link is checked before it
+    is published rather than after a subscriber clicks it.
+
+    Unreachable counts as down. The point is what the reader will see, and a
+    network that cannot reach the site is one more way for them to see nothing.
+    """
+    import httpx
+
+    url = f"{PLATFORM_URL}/track-record"
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as c:
+            r = await c.get(url, headers={"User-Agent": "WinExtraFlow/1.0"})
+            up = r.status_code == 200
+    except Exception as exc:
+        logger.warning("track record unreachable (%s): %s", url, exc)
+        up = False
+    if up:
+        return f"{label}: {url}"
+    logger.warning("track record is DOWN — link replaced in outgoing post")
+    return f"{label}: сайт временно недоступен, журнал публикуем здесь же в канале."
+
 # Market classification comes from services/instruments.py. The copy that
 # used to live here was missing FIXP, GLTR, MDMG and SOFL, so a signal on
 # any of them was captioned "US/EU Stocks" with its prices in USD — four
