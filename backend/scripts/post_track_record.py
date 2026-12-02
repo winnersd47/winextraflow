@@ -150,10 +150,16 @@ async def send(chat: str, text: str) -> bool:
                                "parse_mode": "HTML",
                                "disable_web_page_preview": True,
                                "disable_notification": True})
-    ok = r.json().get("ok")
+    body = r.json()
+    ok = body.get("ok")
     # Telegram rejects a malformed entity with the whole message and the only
-    # trace is this line; print the reason rather than a bare False.
-    print(f"  {chat}: {'отправлено' if ok else 'ОТКАЗ ' + r.text[:160]}")
+    # trace is this line; print the reason rather than a bare False. The
+    # message id is printed on success so the post can be found, and deleted if
+    # it needs to be — there is no undo in this script, and a retry after a
+    # partial failure must not re-send to the channel that already has it.
+    mid = (body.get("result") or {}).get("message_id")
+    print(f"  {chat}: " + (f"отправлено, message_id={mid}" if ok
+                           else "ОТКАЗ " + r.text[:160]))
     return bool(ok)
 
 
