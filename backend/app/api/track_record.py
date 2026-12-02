@@ -35,8 +35,45 @@ CLOSED = (SignalStatus.CLOSED_TP, SignalStatus.CLOSED_SL)
 from app.services.signal_quality import SEED_MARKERS, is_seed_signal as _is_seed  # noqa: E402,F401
 
 
-async def _closed_real(db: AsyncSession) -> list[Signal]:
-    """Closed signals this channel actually published, from real sources only."""
+def outcome_key(s) -> tuple:
+    """Identity of one MARKET outcome, whoever published it.
+
+    Same ticker, direction, entry, result and close minute. Strict on purpose:
+    a source that legitimately re-posts a setup days later, or two setups that
+    happen to share an entry but closed differently, stay separate rows.
+    """
+    closed = s.updated_at.replace(second=0, microsecond=0) if s.updated_at else None
+    return (s.ticker, s.action.value, round(s.entry_price or 0.0, 6),
+            s.status.value, closed)
+
+
+def group_outcomes(rows) -> list[list]:
+    """Rows grouped by market outcome, oldest-created first inside each group.
+
+    One publisher can post the same idea into two channels — HBAN and CVX each
+    appeared twice in the public journal with identical entry, levels, close and
+    result, from `beststocksru` and `ricesignal`. Per provider that is correct
+    bookkeeping (each really sent it), which is why `mark_duplicate_signals`
+    leaves it alone. For a published record it is one outcome counted twice,
+    and the count decides when the aggregate percentage is allowed out.
+    """
+    groups: dict[tuple, list] = {}
+    for s in rows:
+        groups.setdefault(outcome_key(s), []).append(s)
+    for g in groups.values():
+        g.sort(key=lambda s: str(s.created_at or ""))
+    return list(groups.values())
+
+
+async def _closed_real(db: AsyncSession, collapse: bool = True) -> list[Signal]:
+    """Closed signals this channel actually published, from real sources only.
+
+    `collapse` keeps one row per market outcome. It is on by default because
+    every number published off this list — the total that gates MIN_SAMPLE, the
+    win rate, the per-market split — should count a trade once. The channel
+    post turns it off to do its own grouping, so it can say a trade went out in
+    two channels instead of hiding it.
+    """
     # Three filters, three different questions. `_is_seed` inspects the row for
     # fixtures and test tickers. `not_excluded` carries a human judgement made
     # after the fact — duplicates of an outcome already counted. `was_published`
@@ -48,7 +85,10 @@ async def _closed_real(db: AsyncSession) -> list[Signal]:
         select(Signal).where(Signal.status.in_(CLOSED), not_excluded(),
                              was_published())
     )).scalars().all()
-    return [s for s in rows if not _is_seed(s)]
+    rows = [s for s in rows if not _is_seed(s)]
+    if collapse:
+        rows = [g[0] for g in group_outcomes(rows)]
+    return rows
 
 
 def _realized_pct(s: Signal) -> float | None:

@@ -103,7 +103,7 @@ def _rr(s) -> float | None:
 
 async def gather() -> dict:
     """Everything both briefings draw on. No formatting here."""
-    from app.api.track_record import MIN_SAMPLE
+    from app.api.track_record import MIN_SAMPLE, group_outcomes
     from app.database import async_session
     from app.models.paper import PaperAccount
     from app.models.signal import Signal, SignalStatus
@@ -138,6 +138,10 @@ async def gather() -> dict:
         pub_real = [s for s in pub if not is_seed_signal(s)]
         closed = [s for s in pub_real if s.status in (SignalStatus.CLOSED_TP,
                                                       SignalStatus.CLOSED_SL)]
+        # One row per market outcome, the same rule the track-record page
+        # applies. The same publisher posts each idea into two channels, so
+        # HBAN and CVX were each counted twice: "18 of 30" was really 15.
+        closed = [g[0] for g in group_outcomes(closed)]
         out["closed_total"] = len(closed)
 
         def _recent(xs):

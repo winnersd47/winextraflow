@@ -62,23 +62,23 @@ def collapse(graded):
     """One market outcome, one line.
 
     `mark_duplicate_signals` deliberately leaves alone the case where two
-    provider rows published the same setup — per provider that is correct
+    providers published the same setup — per provider that is correct
     bookkeeping, and each really did send it. For a reader it is not: HBAN and
     CVX each appeared twice in this journal with identical entry, levels,
-    close and result, because one BestStocks channel is registered under two
-    provider rows. Showing the same trade twice inflates the record by the
-    thing a journal exists to rule out.
+    close and result, because the same publisher posts every idea into two
+    separate channels (`beststocksru` and `ricesignal` — two real channels, not
+    one channel under two keys; `merge_provider_twins` correctly finds nothing
+    to merge). Showing the same trade twice inflates the record by the thing a
+    journal exists to rule out.
 
     Grouped on (ticker, action, entry, outcome, close time) — strict enough
     that a source legitimately re-posting a setup days later stays two rows.
     """
+    from app.api.track_record import outcome_key
+
     seen: dict[tuple, list] = {}
     for s, pct in graded:
-        key = (s.ticker, s.action.value, round(s.entry_price or 0.0, 6),
-               s.status.value,
-               s.updated_at.replace(second=0, microsecond=0) if s.updated_at
-               else None)
-        seen.setdefault(key, []).append((s, pct))
+        seen.setdefault(outcome_key(s), []).append((s, pct))
     out = []
     for group in seen.values():
         s, pct = group[0]
@@ -94,7 +94,9 @@ async def build() -> list[str]:
     from app.models.signal import SignalStatus
 
     async with async_session() as db:
-        rows = await _closed_real(db)
+        # Ungrouped: collapse() below does the grouping itself so the line can
+        # say the trade went out in two channels instead of hiding it.
+        rows = await _closed_real(db, collapse=False)
 
     graded = [(s, _realized_pct(s)) for s in rows]
     graded = collapse([(s, p) for s, p in graded if p is not None])

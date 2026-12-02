@@ -35,8 +35,8 @@ def sig(ticker="CVX", action="buy", entry=205.15, tp=222.47, sl=202.16,
 # ═══════════════════════════════════════════════════════════════════════
 
 def test_same_trade_from_two_channels_collapses():
-    """One BestStocks channel is registered as two provider rows, so HBAN and
-    CVX each appeared twice with identical entry, levels, close and result.
+    """The same publisher posts each idea into two separate channels, so HBAN
+    and CVX each appeared twice with identical entry, levels, close and result.
     Per provider that is correct bookkeeping; in a journal it is the record
     counting one outcome twice."""
     out = ptr.collapse([(sig(), 8.45), (sig(), 8.45)])
