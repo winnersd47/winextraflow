@@ -7,22 +7,46 @@ linking to that. The briefing already promises "полный текст публ
 же, в канале" when the site is down — this is what makes that promise real.
 
 It is not a workaround for a missing record. The row-by-row journal is NOT
-gated on MIN_SAMPLE — only the aggregate is — so the 18 closed trades that
-exist today are already auditable; what was missing was a way to see them.
+gated on MIN_SAMPLE — only the aggregate is — so the closed trades that exist
+are already auditable; what was missing was a way to see them.
 
 Rows come from `track_record._closed_real`, the same function the web page
 uses, so the two cannot drift apart. Aggregate figures stay hidden below
 MIN_SAMPLE here exactly as they do there.
 
+Run unattended every Monday by the WEF_Journal task (run_journal.bat). An
+unattended publisher to a public channel needs three guards a manual one does
+not:
+
+  * it does not repeat itself. Each channel's last post is remembered as a
+    fingerprint of the rows it carried; if the journal has not changed, that
+    channel is skipped. A catch-up run after a missed start, a manual run beside
+    a scheduled one, and a quiet week all end the same way — nothing is posted
+    twice.
+  * a failure is retried per channel. State is written only after a channel has
+    received every message, so a partial failure re-sends to the channel that
+    missed out and to nobody else.
+  * a failure is visible. The refusal line says FAILED in English as well,
+    because the watchdog scans the shared content.log for exactly that word,
+    and the exit code is non-zero for the scheduler to record.
+
 Usage:
-    py -3.13 scripts/post_track_record.py            # print, send nothing
-    py -3.13 scripts/post_track_record.py --send     # post to both channels
+    py -3.13 scripts/post_track_record.py                # print, send nothing
+    py -3.13 scripts/post_track_record.py --send         # post where it changed
     py -3.13 scripts/post_track_record.py --send --vip-only
+    py -3.13 scripts/post_track_record.py --send --force # post even if unchanged
+    py -3.13 scripts/post_track_record.py --mark-posted  # record the current
+                                                         # journal as already
+                                                         # sent; sends nothing
 """
 
 import asyncio
+import hashlib
+import json
 import os
 import sys
+import tempfile
+from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -36,6 +60,9 @@ from app.config import settings
 # Telegram's hard limit is 4096; leave room for the header a continuation
 # carries so a long journal splits cleanly instead of being rejected whole.
 CHUNK_LIMIT = 3600
+
+# Runtime state, gitignored like feature_post_state.json and onboarding_state.json.
+STATE_PATH = Path(__file__).resolve().parents[1] / "track_record_posted.json"
 
 
 def _rr(s) -> float | None:
@@ -87,11 +114,75 @@ def collapse(graded):
     return out
 
 
-async def build() -> list[str]:
-    """The journal, as one or more messages ready to send."""
+# ── What was already posted ────────────────────────────────────────────────
+
+def fingerprint(graded) -> str:
+    """Identity of the journal's CONTENT, not of the day it was rendered.
+
+    Built from the rows alone. The header carries today's date, which would make
+    every run look new and defeat the point: two runs that would post the same
+    list of trades must get the same fingerprint, so an unattended job can skip
+    instead of re-posting an unchanged journal to subscribers every week.
+    """
+    body = "\n".join(_row(s, p, copies) for s, p, copies in graded)
+    return hashlib.sha1(body.encode("utf-8")).hexdigest()[:16]
+
+
+def load_state(path: Path | None = None) -> dict:
+    """Per-channel record of the last post. Unreadable means empty.
+
+    Failing open is deliberate and the cost is known: a corrupt file can cause
+    one repeated post. Refusing to post until someone repairs a JSON file would
+    be the worse failure for a job nobody is watching.
+    """
+    path = Path(path) if path else STATE_PATH
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        print(f"  (состояние {path.name} не читается: {exc}) — "
+              f"считаю, что ничего не отправлялось")
+        return {}
+
+
+def save_state(state: dict, path: Path | None = None) -> None:
+    """Atomic: a half-written state file reads as empty and re-sends."""
+    path = Path(path) if path else STATE_PATH
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def chats_to_send(chats, state: dict, fp: str, force: bool = False) -> list:
+    """Channels whose last post differs from the journal as it is now."""
+    return [c for c in chats
+            if force or (state.get(str(c)) or {}).get("fingerprint") != fp]
+
+
+def record_sent(state: dict, chat, fp: str, message_ids, now=None) -> None:
+    state[str(chat)] = {
+        "fingerprint": fp,
+        "posted_at": (now or datetime.now(timezone.utc)).isoformat(),
+        "message_ids": list(message_ids),
+    }
+
+
+# ── The journal ────────────────────────────────────────────────────────────
+
+async def build() -> tuple[list[str], str, int]:
+    """The journal as messages ready to send, its fingerprint, and its size."""
     from app.api.track_record import MIN_SAMPLE, _closed_real, _realized_pct
     from app.database import async_session
-    from app.models.signal import SignalStatus
 
     async with async_session() as db:
         # Ungrouped: collapse() below does the grouping itself so the line can
@@ -100,12 +191,13 @@ async def build() -> list[str]:
 
     graded = [(s, _realized_pct(s)) for s in rows]
     graded = collapse([(s, p) for s, p in graded if p is not None])
+    fp = fingerprint(graded)
 
     head = [f"📓 <b>Журнал сделок — {datetime.now(timezone.utc):%d.%m.%Y}</b>", ""]
     if not graded:
         head += ["Закрытых сделок пока нет.",
                  "", "⚠️ Не является инвестиционной рекомендацией."]
-        return ["\n".join(head)]
+        return ["\n".join(head)], fp, 0
 
     wins = [p for _, p, _ in graded if p > 0]
     total = len(graded)
@@ -139,10 +231,11 @@ async def build() -> list[str]:
         size += len(line) + 1
     buf += tail
     msgs.append("\n".join(buf))
-    return msgs
+    return msgs, fp, total
 
 
-async def send(chat: str, text: str) -> bool:
+async def send(chat: str, text: str) -> int | None:
+    """Post one message. Returns its id, or None when Telegram refused."""
     token = settings.telegram_bot_token
     async with httpx.AsyncClient(timeout=20) as c:
         r = await c.post(f"https://api.telegram.org/bot{token}/sendMessage",
@@ -150,43 +243,86 @@ async def send(chat: str, text: str) -> bool:
                                "parse_mode": "HTML",
                                "disable_web_page_preview": True,
                                "disable_notification": True})
-    body = r.json()
-    ok = body.get("ok")
+    try:
+        body = r.json()
+    except Exception:
+        body = {}
     # Telegram rejects a malformed entity with the whole message and the only
-    # trace is this line; print the reason rather than a bare False. The
-    # message id is printed on success so the post can be found, and deleted if
-    # it needs to be — there is no undo in this script, and a retry after a
-    # partial failure must not re-send to the channel that already has it.
-    mid = (body.get("result") or {}).get("message_id")
-    print(f"  {chat}: " + (f"отправлено, message_id={mid}" if ok
-                           else "ОТКАЗ " + r.text[:160]))
-    return bool(ok)
+    # trace is this line; print the reason rather than a bare False. FAILED is
+    # in English on purpose: the watchdog greps content.log for it. The message
+    # id is printed on success so the post can be found, and deleted if it needs
+    # to be — there is no undo in this script.
+    if body.get("ok"):
+        mid = (body.get("result") or {}).get("message_id")
+        print(f"  {chat}: отправлено, message_id={mid}")
+        return mid
+    print(f"  {chat}: ОТКАЗ (FAILED) {r.text[:160]}")
+    return None
 
 
 async def main() -> int:
     args = sys.argv[1:]
-    msgs = await build()
+    msgs, fp, total = await build()
+    force = "--force" in args
+
+    chats = [c for c in (settings.telegram_vip_channel_id,
+                         None if "--vip-only" in args
+                         else settings.telegram_free_channel_id) if c]
+    state = load_state()
+
+    if "--mark-posted" in args:
+        for chat in chats:
+            record_sent(state, chat, fp, [])
+        save_state(state)
+        print(f"Отмечено как уже отправленное: каналов {len(chats)}, "
+              f"сделок в журнале {total}, отпечаток {fp}. Ничего не отправлено.")
+        return 0
 
     if "--send" not in args:
         for i, m in enumerate(msgs, 1):
             print(f"{'=' * 60}\nСООБЩЕНИЕ {i} из {len(msgs)} "
                   f"({len(m)} символов)\n{'=' * 60}\n{m}\n")
+        for chat in chats:
+            last = state.get(str(chat)) or {}
+            if last.get("fingerprint") == fp:
+                print(f"  {chat}: уже отправлено {str(last.get('posted_at'))[:16]}, "
+                      f"без изменений — повторно не пойдёт")
+            else:
+                print(f"  {chat}: отправится")
         print("Ничего не отправлено. Для отправки добавьте --send")
         return 0
 
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    print(f"=== post_track_record {stamp}: сделок в журнале {total}, "
+          f"отпечаток {fp} ===")
+
     if not settings.telegram_bot_token:
-        print("TELEGRAM_BOT_TOKEN не задан — отправлять нечем.")
+        print("TELEGRAM_BOT_TOKEN не задан — отправлять нечем. FAILED")
         return 1
 
-    chats = [settings.telegram_vip_channel_id]
-    if "--vip-only" not in args:
-        chats.append(settings.telegram_free_channel_id)
+    todo = chats_to_send(chats, state, fp, force)
+    for chat in chats:
+        if chat not in todo:
+            last = state.get(str(chat)) or {}
+            print(f"  {chat}: журнал без изменений с "
+                  f"{str(last.get('posted_at'))[:16]} — не отправляю")
 
     ok = True
-    for chat in [c for c in chats if c]:
+    for chat in todo:
+        ids = []
         for m in msgs:
-            ok = await send(chat, m) and ok
+            mid = await send(chat, m)
+            if mid is None:
+                break
+            ids.append(mid)
             await asyncio.sleep(1)
+        if len(ids) < len(msgs):
+            # State stays as it was: the next run retries this channel, and
+            # only this channel.
+            ok = False
+            continue
+        record_sent(state, chat, fp, ids)
+        save_state(state)
     return 0 if ok else 1
 
 
